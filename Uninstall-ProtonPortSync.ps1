@@ -14,7 +14,12 @@ Write-Host 'Removed scheduled task (if it existed).'
 # Kill any running background instance started from this folder.
 $root = $PSScriptRoot
 Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-    Where-Object { $_.CommandLine -and $_.CommandLine -like "*$root\ProtonPortSync.ps1*" } |
+    Where-Object {
+        $cl = [string]$_.CommandLine
+        $root -and $cl.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $cl.IndexOf('ProtonPortSync.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+            $cl.IndexOf('Uninstall-ProtonPortSync', [StringComparison]::OrdinalIgnoreCase) -lt 0
+    } |
     ForEach-Object {
         Stop-Process -Id $_.ProcessId -Force
         Write-Host "Stopped PID $($_.ProcessId)"

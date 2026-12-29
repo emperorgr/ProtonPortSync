@@ -1,6 +1,9 @@
-"""Tests for the 0.2 additions: status.json, on_port_change hook, port reachability check,
-health checks, masking and the support bundle - plus how sync_cycle drives them, against the
-mock qBittorrent and mock ProtonVPN gateway from test_protonportsync.
+"""Tests shared by the macOS and Linux ProtonPortSync (this file is identical in both tests/ folders).
+
+Covers status.json, the on_port_change hook, the port reachability check, health checks, masking,
+the support bundle, the NAT-PMP reply rules, the failure states of sync_cycle, and the settings files.
+The sync tests run against the mock qBittorrent and mock ProtonVPN gateway from test_protonportsync,
+both bound to 127.0.0.1 on port 0.
 
     python3 -m unittest discover -s tests -v
 """
@@ -8,16 +11,33 @@ import json
 import logging
 import os
 import re
-import stat
 import sys
 import tempfile
 import time
 import unittest
 import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import protonportsync as pps  # noqa: E402
-from test_protonportsync import MockGateway, MockQbt  # noqa: E402
+from test_protonportsync import MockGateway, MockQbt, natpmp_refusal, natpmp_reply  # noqa: E402
+
+
+def patched(testcase, obj, name, value):
+    """Replace obj.name for the length of one test. The original comes back even when the test fails."""
+    patcher = mock.patch.object(obj, name, value)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return value
+
+
+def patched_env(testcase, remove=(), **values):
+    """Set or remove environment variables for one test; os.environ is restored exactly afterwards."""
+    patcher = mock.patch.dict(os.environ, values)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    for name in remove:
+        os.environ.pop(name, None)
 
 
 class Capture(logging.Handler):
@@ -32,28 +52,59 @@ class Capture(logging.Handler):
         return any(re.search(pattern, line) for line in self.lines)
 
 
+def capture_logs(testcase):
+    """Send the ProtonPortSync logger to a list for one test; handlers, level and propagate go back afterwards."""
+    saved = (list(pps.log.handlers), pps.log.level, pps.log.propagate)
+
+    def restore():
+        for handler in list(pps.log.handlers):
+            pps.log.removeHandler(handler)
+            if handler not in saved[0]:
+                handler.close()
+        for handler in saved[0]:
+            pps.log.addHandler(handler)
+        pps.log.setLevel(saved[1])
+        pps.log.propagate = saved[2]
+
+    testcase.addCleanup(restore)
+    for handler in list(pps.log.handlers):
+        pps.log.removeHandler(handler)
+    capture = Capture()
+    pps.log.addHandler(capture)
+    pps.log.setLevel(logging.DEBUG)
+    pps.log.propagate = False
+    return capture
+
+
+def process_gone(pid, wait=3.0):
+    """True once the process has exited (a zombie waiting to be reaped counts as exited)."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        try:
+            with open('/proc/%d/stat' % pid) as fh:
+                if fh.read().rsplit(')', 1)[1].split()[0] == 'Z':
+                    return True
+        except (OSError, IndexError):
+            pass                                  # no /proc here (macOS): keep polling kill(0)
+        if time.time() > deadline:
+            return False
+        time.sleep(0.05)
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.dir = self.tmp.name
-        self._env = {k: os.environ.get(k) for k in ('PROTONPORTSYNC_HOME', 'PROTONPORTSYNC_PASSWORD', 'HOME')}
-        os.environ['PROTONPORTSYNC_HOME'] = self.dir
-        self.capture = Capture()
-        for handler in list(pps.log.handlers):
-            pps.log.removeHandler(handler)
-        pps.log.addHandler(self.capture)
-        pps.log.setLevel(logging.DEBUG)
-        pps.log.propagate = False
+        patched_env(self, PROTONPORTSYNC_HOME=self.dir)
+        self.capture = capture_logs(self)
         self.cfg = dict(pps.DEFAULTS)
-
-    def tearDown(self):
-        pps.log.removeHandler(self.capture)
-        for key, value in self._env.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        self.tmp.cleanup()
 
     def script(self, name, body, executable=True):
         path = os.path.join(self.dir, name)
@@ -109,6 +160,11 @@ class StatusFileTests(Base):
         pps.write_status(self.cfg, self.make_state(), path, now=1)
         self.assertFalse(os.path.exists(path))
 
+    def test_status_file_is_private(self):
+        path = os.path.join(self.dir, 'status.json')
+        pps.write_status(self.cfg, self.make_state(), path, now=1000)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
 
 class HookTests(Base):
     def test_nothing_configured(self):
@@ -142,20 +198,39 @@ class HookTests(Base):
         with open(out) as fh:
             self.assertEqual(fh.read(), '777')
 
+    def test_hook_gets_no_password(self):
+        patched_env(self, PROTONPORTSYNC_PASSWORD='s3cret-hook-check')
+        out = os.path.join(self.dir, 'hook-env.txt')
+        self.cfg['on_port_change'] = self.script(
+            'env.sh', '#!/bin/sh\necho "${PROTONPORTSYNC_PASSWORD-unset}" > "%s"\n' % out)
+        pps.run_hook(self.cfg, 1, 2)
+        with open(out) as fh:
+            self.assertEqual(fh.read().strip(), 'unset')
+
     def test_failure_and_timeout_are_reported(self):
         self.cfg['on_port_change'] = self.script('fail.sh', '#!/bin/sh\nexit 3\n')
         pps.run_hook(self.cfg, 1, 2)
         self.assertTrue(self.capture.has('exited with code 3'))
         self.capture.lines.clear()
         self.cfg['on_port_change'] = self.script('slow.sh', '#!/bin/sh\nexec sleep 10\n')
-        saved, pps.HOOK_TIMEOUT = pps.HOOK_TIMEOUT, 1
-        try:
-            started = time.time()
-            pps.run_hook(self.cfg, 1, 2)
-            self.assertLess(time.time() - started, 6)
-        finally:
-            pps.HOOK_TIMEOUT = saved
+        patched(self, pps, 'HOOK_TIMEOUT', 1)
+        started = time.time()
+        pps.run_hook(self.cfg, 1, 2)
+        self.assertLess(time.time() - started, 6)
         self.assertTrue(self.capture.has('did not finish within'))
+
+    def test_hung_hook_and_its_children_are_killed(self):
+        pidfile = os.path.join(self.dir, 'child.pid')
+        self.cfg['on_port_change'] = self.script(
+            'hung.sh', '#!/bin/sh\nsleep 30 &\necho $! > "%s"\nwait\n' % pidfile)
+        patched(self, pps, 'HOOK_TIMEOUT', 1)
+        started = time.time()
+        pps.run_hook(self.cfg, 1, 2)
+        self.assertLess(time.time() - started, 6)
+        self.assertTrue(self.capture.has('did not finish within 1 seconds and was stopped'))
+        with open(pidfile) as fh:
+            child = int(fh.read().strip())
+        self.assertTrue(process_gone(child), 'the hook child is still running')
 
 
 class PortCheckTests(Base):
@@ -163,17 +238,12 @@ class PortCheckTests(Base):
         super().setUp()
         self.answer = '1'
         self.urls = []
-        self._orig = pps.fetch_text
-        pps.fetch_text = lambda url, timeout=10: (self.urls.append(url), self.answer)[1]
+        patched(self, pps, 'fetch_text', lambda url, timeout=10: (self.urls.append(url), self.answer)[1])
         self.cfg['port_check'] = True
         self.cfg['port_check_url'] = 'https://check.example/{port}'
         self.state = pps.State()
         self.state.cycle = pps.new_cycle()
         self.state.cycle.update(state='in_sync', in_sync=True, forwarded_port=51820, qbittorrent_port=51820)
-
-    def tearDown(self):
-        pps.fetch_text = self._orig
-        super().tearDown()
 
     def test_answers(self):
         self.assertIs(pps.check_port_reachable(self.cfg, 51820), True)
@@ -278,7 +348,7 @@ class HealthTests(unittest.TestCase):
 class MaskAndBundleTests(Base):
     def test_mask_text(self):
         home = os.path.join(self.dir, 'home', 'alex')
-        os.environ['HOME'] = home
+        patched_env(self, HOME=home)
         masked = pps.mask_text('pub 185.107.44.9 gw 10.2.0.1 lan 192.168.1.20 lo 127.0.0.1 '
                                'b 172.20.1.1 c 172.32.0.1 path %s/hook.sh bad 999.1.1.1' % home)
         self.assertNotIn('185.107.44.9', masked)
@@ -288,13 +358,28 @@ class MaskAndBundleTests(Base):
             self.assertIn(kept, masked)
         self.assertNotIn(home, masked)
 
+    def test_mask_text_ipv6(self):
+        masked = pps.mask_text('gateway 2001:db8::1 and [2400:cb00::2]:443, loopback ::1, clock 12:30:45')
+        self.assertNotIn('2001:db8::1', masked)
+        self.assertNotIn('2400:cb00::2', masked)
+        self.assertIn('::1', masked)
+        self.assertIn('12:30:45', masked)
+
     def test_masked_config(self):
         cfg = dict(self.cfg, username='alex', webui_url='http://nas.home.example:9090')
         text = pps.masked_config(cfg)
         self.assertNotIn('alex', text)
         self.assertNotIn('nas.home.example', text)
-        self.assertIn('(remote-host):9090', text)
+        self.assertIn('(remote-host)', text)
+        self.assertIn('9090', text)
         self.assertIn('127.0.0.1:8080', pps.masked_config(dict(self.cfg, username='alex')))
+
+    def test_masked_config_hides_credentials_and_remote_host(self):
+        cfg = dict(self.cfg, username='alex', webui_url='http://admin:hunter2@nas.example.net:9090')
+        text = pps.masked_config(cfg)
+        for secret in ('hunter2', 'nas.example.net', 'alex'):
+            self.assertNotIn(secret, text)
+        self.assertIn('(remote-host)', text)
 
     def test_bundle(self):
         cfg_path = os.path.join(self.dir, 'config.json')
@@ -322,30 +407,96 @@ class MaskAndBundleTests(Base):
         fallback = pps.make_support_bundle(self.cfg, make_snap(), cfg_path, os.path.join(self.dir, 'nope'))
         self.assertEqual(os.path.dirname(fallback), self.dir)
 
+    def test_bundle_masks_remote_host_credentials_and_ipv6(self):
+        remote = 'http://admin:hunter2@nas.example.net:9090'
+        cfg_path = os.path.join(self.dir, 'config.json')
+        cfg = dict(self.cfg, username='alex', webui_url=remote)
+        pps.save_config(cfg_path, cfg)
+        os.makedirs(pps.log_dir(), exist_ok=True)
+        with open(os.path.join(pps.log_dir(), 'ProtonPortSync.log'), 'w') as fh:
+            fh.write('2026-06-01 12:00:00 [INFO] WebUI %s via gateway 2001:db8::1\n' % remote)
+        snap = make_snap(webui_url=remote, qbt_ok=False, qbt_error_kind='unreachable',
+                         qbt_error='connection refused', qbt_port=None, qbt_iface='', in_sync=False)
+        out_dir = os.path.join(self.dir, 'out')
+        os.makedirs(out_dir)
+        path = pps.make_support_bundle(cfg, snap, cfg_path, out_dir)
+        with zipfile.ZipFile(path) as zf:
+            parts = {n: zf.read(n).decode('utf-8') for n in zf.namelist()}
+        self.assertIn('report.txt', parts)
+        for name in ('report.txt', 'config.json', 'ProtonPortSync.log'):
+            with self.subTest(name):
+                for secret in ('hunter2', 'nas.example.net', '2001:db8::1'):
+                    self.assertNotIn(secret, parts[name])
+        self.assertIn('(remote-host)', parts['config.json'])
 
-class CycleIntegrationTests(Base):
-    """sync_cycle against the mock gateway and mock qBittorrent."""
+
+class NatPmpReplyTests(unittest.TestCase):
+    def test_valid_reply_is_accepted(self):
+        self.assertEqual(pps.parse_response(natpmp_reply(pps.OP_UDP), pps.OP_UDP, 1), (1, 44139, 60))
+
+    def test_rejected_replies(self):
+        cases = {
+            'answer for another internal port': natpmp_reply(pps.OP_UDP, internal=2),
+            'zero lifetime': natpmp_reply(pps.OP_UDP, lifetime=0),
+            'NAT-PMP version 7': natpmp_reply(pps.OP_UDP, version=7),
+            'external port 0': natpmp_reply(pps.OP_UDP, external=0),
+            'refused (result 2)': natpmp_refusal(pps.OP_UDP, 2),
+        }
+        for label, packet in cases.items():
+            with self.subTest(label):
+                with self.assertRaises(pps.NatPmpError):
+                    pps.parse_response(packet, pps.OP_UDP, 1)
+        with self.assertRaisesRegex(pps.NatPmpError, r'gateway refused \(result 2\)'):
+            pps.parse_response(natpmp_refusal(pps.OP_UDP, 2), pps.OP_UDP, 1)
+
+    def test_short_or_other_opcode_is_not_a_reply(self):
+        self.assertIsNone(pps.parse_response(b'\x00\x81', pps.OP_UDP, 1))
+        self.assertIsNone(pps.parse_response(natpmp_reply(pps.OP_UDP), pps.OP_TCP, 1))
+
+    def test_short_packet_on_the_wire_raises(self):
+        gw = MockGateway()
+        gw.start()
+        self.addCleanup(gw.close)
+        gw.canned[pps.OP_UDP] = b'\x00\x81\x00'
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        with self.assertRaises(pps.NatPmpError):
+            pps.natpmp_exchange('127.0.0.1', gw.port, pps.OP_UDP, 1, 0, 60)
+
+
+class CycleBase(Base):
+    """sync_cycle against the mock gateway and mock qBittorrent. The VPN tunnel lookup returns self.iface."""
+    with_hook = True
 
     def setUp(self):
         super().setUp()
-        os.environ['PROTONPORTSYNC_PASSWORD'] = 'secret'
-        pps.NATPMP_TIMEOUT = 0.3
-        pps.NATPMP_TRIES = 1
-        self.gw = MockGateway()
-        self.gw.start()
-        self.qbt = MockQbt()
+        patched_env(self, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        self.iface = None
+        patched(self, pps, 'detect_vpn_interface', lambda gateway, *a, **k: self.iface)
+        self.gw = self.start_gateway()
+        self.qbt = self.new_qbt()
         self.config_path = os.path.join(self.dir, 'config.json')
         self.hook_out = os.path.join(self.dir, 'hook-calls.txt')
         self.cfg.update(webui_url='http://127.0.0.1:%d' % self.qbt.port, nat_pmp_gateway='127.0.0.1',
-                        nat_pmp_port=self.gw.port, manage_interface=False,
-                        on_port_change=self.script('hook.sh', '#!/bin/sh\necho "$PPS_OLD_PORT->$PPS_NEW_PORT" >> "%s"\n' % self.hook_out))
+                        nat_pmp_port=self.gw.port, manage_interface=False)
+        if self.with_hook:
+            self.cfg['on_port_change'] = self.script(
+                'hook.sh', '#!/bin/sh\necho "$PPS_OLD_PORT->$PPS_NEW_PORT" >> "%s"\n' % self.hook_out)
         pps.save_config(self.config_path, self.cfg)
         self.state = pps.State()
 
-    def tearDown(self):
-        self.gw.close()
-        self.qbt.close()
-        super().tearDown()
+    def start_gateway(self):
+        gw = MockGateway()
+        gw.start()
+        self.addCleanup(gw.close)
+        return gw
+
+    def new_qbt(self):
+        qbt = MockQbt()
+        self.addCleanup(qbt.close)
+        return qbt
 
     def cycle(self):
         return pps.sync_cycle(self.cfg, self.state, self.config_path)
@@ -356,6 +507,8 @@ class CycleIntegrationTests(Base):
         with open(self.hook_out) as fh:
             return fh.read().split()
 
+
+class CycleIntegrationTests(CycleBase):
     def test_change_records_state_and_runs_hook_once(self):
         self.assertTrue(self.cycle())
         cyc = self.state.cycle
@@ -374,8 +527,7 @@ class CycleIntegrationTests(Base):
         self.gw.close()
         self.assertFalse(self.cycle())
         self.assertEqual((self.state.cycle['state'], self.state.cycle['vpn_connected']), ('vpn_down', False))
-        self.gw = MockGateway()
-        self.gw.start()
+        self.gw = self.start_gateway()
         self.cfg['nat_pmp_port'] = self.gw.port
         os.environ['PROTONPORTSYNC_PASSWORD'] = 'wrong'
         self.assertFalse(self.cycle())
@@ -388,24 +540,167 @@ class CycleIntegrationTests(Base):
         self.assertFalse(self.cycle())
         self.assertEqual(self.state.cycle['state'], 'qbt_unreachable')
         self.assertIn('unreachable', self.state.cycle['error'])
-        self.qbt = MockQbt()                                              # tearDown closes this one
 
     def test_snapshot_and_interface_findings(self):
         self.cfg['manage_interface'] = True
-        orig = pps.detect_vpn_interface
-        pps.detect_vpn_interface = lambda gateway, *a, **k: 'tun9'
-        try:
-            self.assertTrue(self.cycle())
-            snap = pps.gather_snapshot(self.cfg)
-            self.assertTrue(snap['qbt_ok'] and snap['in_sync'])
-            self.assertEqual((snap['port'], snap['qbt_iface'], snap['vpn_iface']), (44139, 'tun9', 'tun9'))
-            self.assertFalse([i for i in pps.health_checks(snap) if i['level'] in ('WARN', 'ERROR')])
-            self.qbt.prefs['current_network_interface'] = ''
-            snap = pps.gather_snapshot(self.cfg)
-            self.assertFalse(snap['in_sync'])
-            self.assertTrue(any('not bound' in i['message'] for i in pps.health_checks(snap)))
-        finally:
-            pps.detect_vpn_interface = orig
+        self.iface = 'tun9'
+        self.assertTrue(self.cycle())
+        snap = pps.gather_snapshot(self.cfg)
+        self.assertTrue(snap['qbt_ok'] and snap['in_sync'])
+        self.assertEqual((snap['port'], snap['qbt_iface'], snap['vpn_iface']), (44139, 'tun9', 'tun9'))
+        self.assertFalse([i for i in pps.health_checks(snap) if i['level'] in ('WARN', 'ERROR')])
+        self.qbt.prefs['current_network_interface'] = ''
+        snap = pps.gather_snapshot(self.cfg)
+        self.assertFalse(snap['in_sync'])
+        self.assertTrue(any('not bound' in i['message'] for i in pps.health_checks(snap)))
+
+
+class CycleFailureTests(CycleBase):
+    with_hook = False
+
+    def test_ban_is_reported_and_backed_off(self):
+        self.qbt.ban = True
+        self.assertFalse(self.cycle())
+        cyc = self.state.cycle
+        self.assertEqual(cyc['state'], 'qbt_banned')
+        self.assertIn('banned', cyc['error'])
+        self.assertGreater(self.state.ban_until, time.time())
+        self.assertEqual(self.qbt.set_calls, [])
+        self.assertTrue(self.capture.has('banned'))
+
+    def test_ban_shows_in_status(self):
+        self.qbt.ban = True
+        snap = pps.gather_snapshot(self.cfg, self.config_path)
+        self.assertFalse(snap['qbt_ok'])
+        self.assertEqual(snap['qbt_error_kind'], 'banned')
+
+    def test_expired_session_relogs_exactly_once(self):
+        self.assertTrue(self.cycle())
+        self.assertEqual(self.qbt.logins, 1)
+        self.qbt.expire_next = True
+        self.assertTrue(self.cycle())
+        self.assertEqual(self.qbt.logins, 2)
+        self.assertEqual(self.state.cycle['state'], 'in_sync')
+
+    def test_legacy_fails_page_is_an_auth_failure_and_not_retried(self):
+        os.environ['PROTONPORTSYNC_PASSWORD'] = 'wrong'
+        self.qbt.legacy_fails = True
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'auth_failed')
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'auth_failed')
+        self.assertEqual(self.qbt.login_attempts, 1)
+
+    def test_rejected_password_is_not_retried_by_status(self):
+        os.environ['PROTONPORTSYNC_PASSWORD'] = 'wrong'
+        self.assertFalse(self.cycle())
+        pps.write_status(self.cfg, self.state, pps.status_path(self.config_path), force=True)
+        before = self.qbt.login_attempts
+        snap = pps.gather_snapshot(self.cfg, self.config_path)
+        self.assertEqual(snap['qbt_error_kind'], 'auth')
+        self.assertEqual(self.qbt.login_attempts, before)
+
+    def test_tcp_silent_leaves_port_unverified_and_applies_nothing(self):
+        self.gw.canned[pps.OP_TCP] = None
+        self.assertFalse(self.cycle())
+        cyc = self.state.cycle
+        self.assertEqual((cyc['state'], cyc['vpn_connected']), ('port_unverified', True))
+        self.assertEqual(self.qbt.set_calls, [])
+        self.assertEqual(self.qbt.prefs['listen_port'], 51274)
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 0)
+
+    def test_gateway_refusal_is_reported_in_state_and_log(self):
+        self.gw.canned[pps.OP_UDP] = natpmp_refusal(pps.OP_UDP, 2)
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'port_unverified')
+        self.assertTrue(self.capture.has('gateway refused'))
+        self.assertEqual(self.qbt.set_calls, [])
+
+    def test_malformed_gateway_replies_are_never_applied(self):
+        cases = {
+            'answer for another internal port': natpmp_reply(pps.OP_UDP, internal=2),
+            'zero lifetime': natpmp_reply(pps.OP_UDP, lifetime=0),
+            'NAT-PMP version 7': natpmp_reply(pps.OP_UDP, version=7),
+            'external port 0': natpmp_reply(pps.OP_UDP, external=0),
+            'short packet': b'\x00\x81\x00',
+        }
+        for label, packet in cases.items():
+            with self.subTest(label):
+                self.gw.canned[pps.OP_UDP] = packet
+                self.state = pps.State()
+                self.assertFalse(self.cycle())
+                self.assertEqual(self.state.cycle['state'], 'port_unverified')
+                self.assertEqual(self.qbt.set_calls, [])
+        self.assertEqual(self.qbt.prefs['listen_port'], 51274)
+
+    def test_refused_port_is_an_error(self):
+        self.qbt.reject_keys = {'listen_port'}
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'error')
+        self.assertIn('did not accept the new port', self.state.cycle['error'])
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 0)
+
+    def test_rejected_interface_is_an_error_not_in_sync(self):
+        self.cfg['manage_interface'] = True
+        self.iface = 'tun9'
+        self.qbt.prefs['listen_port'] = 44139
+        self.qbt.reject_keys = {'current_network_interface'}
+        self.assertFalse(self.cycle())
+        cyc = self.state.cycle
+        self.assertEqual((cyc['state'], cyc['in_sync']), ('error', False))
+        self.assertEqual(self.qbt.prefs['current_network_interface'], '')
+        self.assertTrue(self.capture.has('did not accept network interface'))
+
+    def test_missing_tunnel_still_applies_port_but_is_not_in_sync(self):
+        self.cfg['manage_interface'] = True
+        self.iface = None
+        self.cycle()        # the return value differs by platform (macOS False, Linux True); the state does not
+        cyc = self.state.cycle
+        self.assertEqual((cyc['state'], cyc['in_sync']), ('iface_missing', False))
+        self.assertEqual(self.qbt.prefs['listen_port'], 44139)
+        self.assertEqual(self.qbt.prefs['current_network_interface'], '')
+
+    def test_client_is_rebuilt_when_the_webui_url_changes(self):
+        self.assertTrue(self.cycle())
+        other = self.new_qbt()
+        self.cfg['webui_url'] = 'http://127.0.0.1:%d' % other.port
+        self.assertTrue(self.cycle())
+        self.assertEqual((self.qbt.logins, other.logins), (1, 1))
+        self.assertTrue(self.state.qbt.base.endswith(':%d' % other.port))
+        self.assertEqual(other.prefs['listen_port'], 44139)
+
+
+class ConfigAndSettingsTests(Base):
+    def test_non_object_or_broken_config_is_refused(self):
+        path = os.path.join(self.dir, 'config.json')
+        for text in ('[]', '"text"', '42', 'null', '{"webui_url": '):
+            with self.subTest(text=text):
+                with open(path, 'w') as fh:
+                    fh.write(text)
+                with self.assertRaises(pps.ConfigError):
+                    pps.load_config(path)
+
+    def test_missing_config_is_a_config_error(self):
+        with self.assertRaises(pps.ConfigError):
+            pps.load_config(os.path.join(self.dir, 'absent.json'))
+
+    def test_config_flag_works_before_and_after_the_command(self):
+        parser = pps.build_parser()
+        self.assertEqual(parser.parse_args(['status', '--config', '/x/c.json']).config, '/x/c.json')
+        self.assertEqual(parser.parse_args(['--config', '/a.json', 'status']).config, '/a.json')
+        self.assertEqual(parser.parse_args(['run', '--config', '/y.json', '--interval', '7']).config, '/y.json')
+        self.assertEqual(parser.parse_args(['once']).config, pps.default_config_path())
+
+    def test_config_file_is_private_even_when_it_was_wider(self):
+        path = os.path.join(self.dir, 'config.json')
+        pps.save_config(path, dict(self.cfg))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        os.chmod(path, 0o644)
+        pps.save_config(path, dict(self.cfg, username='alex'))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_version_is_0_2_1_beta_1(self):
+        self.assertEqual(pps.__version__, '0.2.1-beta.1')
 
 
 if __name__ == '__main__':

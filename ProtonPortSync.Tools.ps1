@@ -18,6 +18,13 @@ function Get-StatusFilePath {
     return (Join-Path (Split-Path -Parent $ConfigPath) 'status.json')
 }
 
+# Writes UTF-8 without a byte-order mark. Windows PowerShell 5.1's -Encoding UTF8 adds one,
+# which some JSON readers (and the widget/monitoring scripts) reject.
+function Write-Utf8File {
+    param([string]$Path, [string]$Text)
+    [IO.File]::WriteAllText($Path, [string]$Text, (New-Object System.Text.UTF8Encoding $false))
+}
+
 function Write-StatusFile {
     <#
         Writes the current state as JSON. To avoid needless disk writes it only rewrites the
@@ -48,7 +55,7 @@ function Write-StatusFile {
     $data['updatedUtc'] = $now.ToString('yyyy-MM-ddTHH:mm:ssZ')
     try {
         $tmp = "$Path.tmp"
-        ($data | ConvertTo-Json) | Set-Content -LiteralPath $tmp -Encoding UTF8
+        Write-Utf8File -Path $tmp -Text ((@($data | ConvertTo-Json)) -join "`r`n")
         Move-Item -LiteralPath $tmp -Destination $Path -Force
         $script:StatusSignature = $signature
         $script:StatusWrittenAt = $now
@@ -63,21 +70,30 @@ function Get-HookCommandLine {
     <# Maps a hook file to the program + arguments that run it. Returns $null if unsupported. #>
     param([string]$Path)
     switch ([IO.Path]::GetExtension($Path).ToLowerInvariant()) {
-        '.ps1' { return [pscustomobject]@{ File = 'powershell.exe'
+        '.ps1' { return [pscustomobject]@{ File = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
                     Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Path`"" } }
-        '.cmd' { return [pscustomobject]@{ File = 'cmd.exe'; Arguments = "/d /c `"`"$Path`"`"" } }
-        '.bat' { return [pscustomobject]@{ File = 'cmd.exe'; Arguments = "/d /c `"`"$Path`"`"" } }
+        '.cmd' { return [pscustomobject]@{ File = "$env:SystemRoot\System32\cmd.exe"; Arguments = "/d /c `"`"$Path`"`"" } }
+        '.bat' { return [pscustomobject]@{ File = "$env:SystemRoot\System32\cmd.exe"; Arguments = "/d /c `"`"$Path`"`"" } }
         '.exe' { return [pscustomobject]@{ File = $Path; Arguments = '' } }
         default { return $null }
     }
 }
 
+# Seconds an OnPortChange hook may run before it is stopped.
+$script:HookTimeoutSeconds = 15
+
 function Start-HookProcess {
     <# Runs the hook hidden and waits up to $TimeoutMs. Returns the exit code, or $null on timeout. #>
-    param([string]$File, [string]$Arguments, [int]$TimeoutMs = 15000)
+    param([string]$File, [string]$Arguments, [int]$TimeoutMs = ($script:HookTimeoutSeconds * 1000))
     $p = Start-Process -FilePath $File -ArgumentList $Arguments -WindowStyle Hidden -PassThru
     if ($p.WaitForExit($TimeoutMs)) { return $p.ExitCode }
-    try { $p.Kill() } catch { }
+    # Stop the whole process tree (the hook may have started children), then fall back to the launcher only.
+    $stopped = $false
+    try {
+        & "$env:SystemRoot\System32\taskkill.exe" /PID $p.Id /T /F 2>$null | Out-Null
+        $stopped = ($LASTEXITCODE -eq 0)
+    } catch { }
+    if (-not $stopped) { try { $p.Kill() } catch { } }
     return $null
 }
 
@@ -110,8 +126,8 @@ function Invoke-PortChangeHook {
         for ($i = 0; $i -lt $names.Count; $i++) {
             [Environment]::SetEnvironmentVariable($names[$i], $values[$i], 'Process')
         }
-        $code = Start-HookProcess -File $cmd.File -Arguments $cmd.Arguments
-        if ($null -eq $code) { Write-Log "OnPortChange: $path did not finish within 15 seconds and was stopped." 'WARN' }
+        $code = Start-HookProcess -File $cmd.File -Arguments $cmd.Arguments -TimeoutMs ($script:HookTimeoutSeconds * 1000)
+        if ($null -eq $code) { Write-Log "OnPortChange: $path did not finish within $script:HookTimeoutSeconds seconds and was stopped." 'WARN' }
         elseif ($code -ne 0) { Write-Log "OnPortChange: $path exited with code $code." 'WARN' }
         else { Write-Log "OnPortChange: ran $path." 'INFO' }
     }
@@ -130,10 +146,15 @@ function Invoke-PortChangeHook {
 function Get-PortCheckText {
     param([string]$Url)
     try {
+        try {   # the check service needs TLS 1.2; older defaults can fail
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        } catch { }
         $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 10
         $c = $r.Content
         if ($c -is [byte[]]) { $c = [Text.Encoding]::ASCII.GetString($c) }
-        return [string]$c
+        $c = [string]$c
+        if ($c.Length -gt 200) { $c = $c.Substring(0, 200) }   # a real answer is one digit; never parse more
+        return $c
     } catch { return $null }
 }
 
@@ -164,7 +185,11 @@ function Invoke-PortCheckIfDue {
 
     if ($null -eq $Config.PSObject.Properties['PortCheck'] -or -not $Config.PortCheck) { return }
     if (-not $Cycle -or -not $Cycle.InSync -or -not $Cycle.VpnPort) {
+        # Not in sync: forget the last result so status.json never shows a stale reachable flag.
         $script:PortCheckClosedCount = 0
+        $script:PortReachable = $null
+        $script:PortCheckedUtc = $null
+        $script:PortCheckedPort = $null      # after a re-sync, look again soon
         return
     }
     $port = [int]$Cycle.VpnPort
@@ -204,6 +229,8 @@ function Invoke-PortCheckIfDue {
         }
     }
     else {
+        # An unknown answer restarts the two-closed rule: only consecutive closed results count.
+        $script:PortCheckClosedCount = 0
         Write-Log 'Port check service gave no usable answer; will try again later.' 'INFO'
     }
 }
@@ -252,7 +279,7 @@ function Get-HealthChecks {
             $items.Add((New-HealthItem 'ERROR' 'qBittorrent rejected the username or password.' `
                 'Run ProtonPortSync.Setup.ps1 again and enter the Web UI password (Tools > Options > Web UI).'))
         }
-        elseif ($msg -match 'banned|403') {
+        elseif ($msg -match 'banned') {
             $items.Add((New-HealthItem 'ERROR' 'qBittorrent has banned this computer after too many failed logins.' `
                 'Restart qBittorrent (this clears the ban), then check the password with Setup.'))
         }
@@ -311,19 +338,54 @@ function Get-HealthChecks {
 # ---------------------------------------------------------------------------
 
 function ConvertTo-MaskedText {
-    <# Removes public IPv4 addresses and the user's profile path from text that may be shared. #>
+    <#
+        Removes what identifies the user or the network from text that may be shared: public IPv4 and
+        IPv6 addresses, the host part of URLs (unless it is this computer), user:password@ in URLs and
+        the profile folder (also its 8.3 short-name form). Private IPv4 addresses stay readable.
+    #>
     param([string]$Text)
     if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $ci = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+
+    # URLs: keep scheme, port and path; hide user info and any host that is not this computer.
+    $Text = [regex]::Replace($Text, '\b([a-z][a-z0-9+.\-]*://)(?:([^/\s@]+)@)?(\[[^\]\s/]*\]|[^/\s:?#"''<>\[\]]+)', {
+        param($m)
+        $auth = ''
+        if ($m.Groups[2].Success) { $auth = '(removed)@' }
+        $hostName = $m.Groups[3].Value
+        if ($hostName -notmatch '^(localhost|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\]|::1)$') { $hostName = '(remote-host)' }
+        return $m.Groups[1].Value + $auth + $hostName
+    }, $ci)
+
     $private = '^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)'
     $Text = [regex]::Replace($Text, '\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b', {
         param($m)
         if ($m.Value -match $private) { return $m.Value }
         return 'x.x.x.x'
     })
-    foreach ($p in @($env:USERPROFILE, $env:LOCALAPPDATA)) {
-        if ($p -and $p.Length -gt 3) {
-            $Text = $Text.Replace($p, $(if ($p -eq $env:USERPROFILE) { '%USERPROFILE%' } else { '%LOCALAPPDATA%' }))
+
+    # IPv6 addresses (::1 stays: it is this computer). Needs "::" or eight groups, so times like 12:00:00 are safe.
+    $Text = [regex]::Replace($Text, '(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}|[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?|::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})(?![0-9A-Za-z:])', {
+        param($m)
+        if ($m.Value -eq '::1') { return $m.Value }
+        return '(ipv6)'
+    })
+
+    # Profile folder: any letter case, and the 8.3 short name (e.g. ALEXDO~1) when Windows has one.
+    $profileDir = $env:USERPROFILE
+    if ($profileDir -and $profileDir.Length -gt 3) {
+        $variants = New-Object System.Collections.Generic.List[string]
+        $variants.Add($profileDir)
+        try {
+            $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($profileDir).ShortPath
+            if ($short) { $variants.Add([string]$short) }
+        } catch { }
+        foreach ($v in $variants) {
+            $Text = [regex]::Replace($Text, [regex]::Escape($v), '%USERPROFILE%', $ci)
         }
+    }
+    if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Length -gt 3) {
+        $Text = [regex]::Replace($Text, [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%', $ci)
     }
     return $Text
 }
@@ -383,22 +445,22 @@ function New-SupportBundle {
     New-Item -ItemType Directory -Path $work -Force | Out-Null
     try {
         $items = Get-HealthChecks -Snap $Snap -Config $Config
-        Set-Content -LiteralPath (Join-Path $work 'report.txt') -Value (Get-HealthReportText -Snap $Snap -Config $Config -Items $items) -Encoding UTF8
-        Set-Content -LiteralPath (Join-Path $work 'config.json') -Value (Get-MaskedConfigJson -Config $Config) -Encoding UTF8
+        Write-Utf8File -Path (Join-Path $work 'report.txt') -Text ((Get-HealthReportText -Snap $Snap -Config $Config -Items $items) + "`r`n")
+        Write-Utf8File -Path (Join-Path $work 'config.json') -Text ((Get-MaskedConfigJson -Config $Config) + "`r`n")
 
         foreach ($name in 'status.json', 'update-state.json') {
             $src = Join-Path $dataDir $name
             if (Test-Path -LiteralPath $src) {
-                Set-Content -LiteralPath (Join-Path $work $name) -Encoding UTF8 `
-                    -Value (ConvertTo-MaskedText -Text (Get-Content -LiteralPath $src -Raw))
+                Write-Utf8File -Path (Join-Path $work $name) `
+                    -Text ((ConvertTo-MaskedText -Text (Get-Content -LiteralPath $src -Raw -Encoding UTF8)) + "`r`n")
             }
         }
         foreach ($name in 'ProtonPortSync.log', 'ProtonPortSync.log.old') {
             $src = Join-Path $dataDir $name
             if (Test-Path -LiteralPath $src) {
                 $tail = @(Get-Content -LiteralPath $src -Tail 1000)
-                Set-Content -LiteralPath (Join-Path $work $name) -Encoding UTF8 `
-                    -Value (ConvertTo-MaskedText -Text ($tail -join "`r`n"))
+                Write-Utf8File -Path (Join-Path $work $name) `
+                    -Text ((ConvertTo-MaskedText -Text ($tail -join "`r`n")) + "`r`n")
             }
         }
 

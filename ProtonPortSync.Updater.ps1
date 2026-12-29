@@ -51,6 +51,7 @@ function Get-UpdateStateDir {
 
 function Get-UpdateState {
     $path = Join-Path (Get-UpdateStateDir) 'update-state.json'
+    $script:UpdateStateUnreadable = $false
     $state = [pscustomobject]@{
         LastCheckUtc    = ''
         SkipVersions    = @()
@@ -61,11 +62,16 @@ function Get-UpdateState {
     }
     if (Test-Path -LiteralPath $path) {
         try {
-            $raw = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+            # UTF-8 read: a BOM is accepted, and no BOM is written any more.
+            $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+            if ($null -eq $raw) { throw 'the state file is empty' }
             foreach ($p in $state.PSObject.Properties) {
                 if ($null -ne $raw.PSObject.Properties[$p.Name]) { $state.($p.Name) = $raw.($p.Name) }
             }
-        } catch { }
+        } catch {
+            # The file exists but cannot be read: use defaults for this run and never overwrite it.
+            $script:UpdateStateUnreadable = $true
+        }
     }
     $state.SkipVersions = @($state.SkipVersions | Where-Object { $_ })
     return $state
@@ -75,8 +81,24 @@ function Save-UpdateState {
     param($State)
     $dir = Get-UpdateStateDir
     if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-    $State | ConvertTo-Json -Depth 4 |
-        Set-Content -LiteralPath (Join-Path $dir 'update-state.json') -Encoding UTF8
+    $path = Join-Path $dir 'update-state.json'
+    # An unreadable state file is left alone: it may hold the rollback marker.
+    if ($script:UpdateStateUnreadable -and (Test-Path -LiteralPath $path)) { return }
+    $json = [string]($State | ConvertTo-Json -Depth 4)
+    # Write a temp file, then move it over the old one: a crash never leaves a half-written file.
+    $tmp = "$path.tmp"
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $tmp -Destination $path -Force
+}
+
+function Test-UpdateVersionSkipped {
+    <# Compares tags and stored skip entries without the leading 'v', so 'v1.2.3' and '1.2.3' match. #>
+    param($State, [string]$Tag)
+    $want = $Tag -replace '^[vV]', ''
+    foreach ($entry in @($State.SkipVersions)) {
+        if (([string]$entry -replace '^[vV]', '') -eq $want) { return $true }
+    }
+    return $false
 }
 
 # ---------------------------------------------------------------------------
@@ -85,7 +107,7 @@ function Save-UpdateState {
 
 function ConvertTo-UpdateVersion {
     param([string]$Text)
-    if ($Text -match '^v?(\d+)\.(\d+)\.(\d+)$') {
+    if ($Text -cmatch '^v([0-9]+)\.([0-9]+)\.([0-9]+)$') {
         return [version]('{0}.{1}.{2}' -f $Matches[1], $Matches[2], $Matches[3])
     }
     return $null
@@ -197,19 +219,36 @@ function Test-UpdateFileName {
     return $false
 }
 
+function Test-WindowsReservedName {
+    <# CON, PRN, AUX, NUL, COM1-9 and LPT1-9 name devices on Windows, with or without an extension. #>
+    param([string]$Name)
+    $base = $Name -replace '\..*$', ''
+    return ($base -match '^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$')
+}
+
 function Expand-UpdateArchive {
     <# Extracts ONLY <root>/<file> entries whose file name is on the allow-list.
-       Entry paths are never used to build a destination, so '..' tricks do nothing. #>
+       Entry paths are never used to build a destination, so '..' tricks do nothing.
+       The total size of the selected entries is capped before anything is written. #>
     param([string]$Zip, [string]$StageDir)
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $maxTotal = 5MB
     $archive = [System.IO.Compression.ZipFile]::OpenRead($Zip)
     try {
+        $wanted = @()
+        $total = [long]0
         foreach ($entry in $archive.Entries) {
             $parts = $entry.FullName -split '[\\/]'
             if ($parts.Count -ne 2) { continue }
             if (($parts[0] -in @('', '.', '..')) -or [string]::IsNullOrEmpty($parts[1])) { continue }
             if (-not (Test-UpdateFileName $parts[1])) { continue }
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $StageDir $parts[1]), $true)
+            if (Test-WindowsReservedName $parts[1]) { continue }
+            $wanted += [pscustomobject]@{ Entry = $entry; Name = $parts[1] }
+            $total += [long]$entry.Length
+        }
+        if ($total -gt $maxTotal) { throw "the archive contents are too large ($total bytes)" }
+        foreach ($item in $wanted) {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($item.Entry, (Join-Path $StageDir $item.Name), $true)
         }
     } finally {
         $archive.Dispose()
@@ -233,7 +272,7 @@ function Test-StagedUpdate {
         }
     }
     $main = Get-Content -LiteralPath (Join-Path $StageDir 'ProtonPortSync.ps1') -Raw
-    if ($main -notmatch '\$script:Version\s*=\s*''(\d+\.\d+\.\d+)''') {
+    if ($main -notmatch '\$script:Version\s*=\s*''([0-9]+\.[0-9]+\.[0-9]+)''') {
         return 'cannot read the version inside ProtonPortSync.ps1'
     }
     if ([version]$Matches[1] -ne $ExpectedVersion) {
@@ -247,8 +286,12 @@ function Backup-CurrentInstall {
     $root = Join-Path (Get-UpdateStateDir) 'backup'
     $dest = Join-Path $root $script:Version
     New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
-        if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+    # A complete backup of this version already exists (from an earlier update): keep it
+    # rather than overwrite it with files that may be newer.
+    if (-not (Test-Path -LiteralPath (Join-Path $dest 'ProtonPortSync.ps1'))) {
+        foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
+            if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+        }
     }
     # keep only the three newest backups
     Get-ChildItem -LiteralPath $root -Directory | Sort-Object LastWriteTime -Descending |
@@ -260,6 +303,7 @@ function Restore-UpdateBackup {
     param([string]$BackupDir)
     $dir = Get-UpdateInstallDir
     foreach ($file in (Get-ChildItem -LiteralPath $BackupDir -File)) {
+        if (-not (Test-UpdateFileName $file.Name)) { continue }
         Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dir $file.Name) -Force
     }
 }
@@ -294,21 +338,32 @@ function Install-Update {
         $problem = Test-StagedUpdate -StageDir $stage -ExpectedVersion $Release.Version
         if ($problem) { throw "update rejected: $problem" }
 
-        $backup = Backup-CurrentInstall
-        try {
-            Copy-StagedFiles -StageDir $stage
-        } catch {
-            $why = $_.Exception.Message
-            Restore-UpdateBackup -BackupDir $backup
-            throw "could not replace the files ($why); the previous version was restored"
+        $state = Get-UpdateState
+        if ($script:UpdateStateUnreadable) {
+            throw 'update-state.json cannot be read, so the update is not installed without rollback protection (fix or delete that file)'
         }
 
-        $state = Get-UpdateState
+        $backup = Backup-CurrentInstall
+
+        # The pending marker is written BEFORE any file is replaced, so a crash during the
+        # copy is still visible to the next start.
         $state.PendingFrom     = $script:Version
         $state.PendingTo       = $Release.Version.ToString()
         $state.PendingAttempts = 0
         $state.PendingBackup   = $backup
         Save-UpdateState $state
+
+        try {
+            Copy-StagedFiles -StageDir $stage
+        } catch {
+            $why = $_.Exception.Message
+            $restoreNote = 'the previous version was restored'
+            try { Restore-UpdateBackup -BackupDir $backup }
+            catch { $restoreNote = "restoring the previous version also failed: $($_.Exception.Message)" }
+            $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+            Save-UpdateState $state
+            throw "could not replace the files ($why); $restoreNote"
+        }
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -319,7 +374,7 @@ function Invoke-AutoUpdate {
     param($Config, [switch]$CheckOnly)
     $result = [pscustomobject]@{ Result = 'error'; Message = ''; Release = $null }
     try {
-        $current = ConvertTo-UpdateVersion $script:Version
+        $current = ConvertTo-UpdateVersion ('v' + $script:Version)
         if (-not $current) { $current = [version]'0.0.0' }
 
         $latest = Get-LatestRelease
@@ -334,7 +389,7 @@ function Invoke-AutoUpdate {
             return $result
         }
         $result.Release = $latest
-        if ($state.SkipVersions -contains $latest.Tag) {
+        if (Test-UpdateVersionSkipped -State $state -Tag $latest.Tag) {
             $result.Result  = 'skipped'
             $result.Message = "Version $($latest.Version) is skipped because it failed to start on this PC earlier."
             return $result
@@ -351,6 +406,12 @@ function Invoke-AutoUpdate {
             return $result
         }
 
+        if ($state.PendingTo) {
+            # Do not stack a second update on one that has not been confirmed as running yet.
+            $result.Result  = 'pending'
+            $result.Message = "Version $($latest.Version) waits until the installed update $($state.PendingTo) is confirmed as running."
+            return $result
+        }
         Install-Update -Release $latest
         $result.Result  = 'updated'
         $result.Message = "Updated ProtonPortSync $script:Version -> $($latest.Version)."
@@ -365,10 +426,21 @@ function Invoke-AutoUpdate {
 # Start-up bookkeeping: confirm a new version works, or roll it back
 # ---------------------------------------------------------------------------
 
+function Register-UpdateStartAttempt {
+    <# Call once, as early as possible in a background start: counts this start towards the
+       rollback limit of a version on probation. Only the first call in a process counts. #>
+    if ($script:StartAttemptRegistered) { return }
+    $script:StartAttemptRegistered = $true
+    $state = Get-UpdateState
+    if (-not $state.PendingTo -or ($state.PendingTo -ne $script:Version)) { return }
+    $state.PendingAttempts = [int]$state.PendingAttempts + 1
+    Save-UpdateState $state
+}
+
 function Resolve-PendingUpdate {
     <# Call once when the background service starts.
        Returns 'none', 'pending' (new version is on probation) or 'rollback' (the
-       previous version was restored: the caller must relaunch and exit). #>
+       previous version was restored: the caller must relaunch and exit). Never throws. #>
     $state = Get-UpdateState
     if (-not $state.PendingTo) { return 'none' }
 
@@ -379,22 +451,32 @@ function Resolve-PendingUpdate {
         return 'none'
     }
 
-    $state.PendingAttempts = [int]$state.PendingAttempts + 1
-    if ($state.PendingAttempts -le 3) {
+    # Count this start unless Register-UpdateStartAttempt already did so in this process.
+    if (-not $script:StartAttemptRegistered) {
+        $state.PendingAttempts = [int]$state.PendingAttempts + 1
+    }
+    if ([int]$state.PendingAttempts -le 3) {
         Save-UpdateState $state
         return 'pending'
     }
 
     Write-Log "Version $script:Version failed to stay running 3 times; rolling back to $($state.PendingFrom)." 'ERROR'
+    $restored = $false
     if ($state.PendingBackup -and (Test-Path -LiteralPath $state.PendingBackup)) {
-        Restore-UpdateBackup -BackupDir $state.PendingBackup
+        try {
+            Restore-UpdateBackup -BackupDir $state.PendingBackup
+            $restored = $true
+        } catch {
+            Write-Log "Rollback failed: $($_.Exception.Message)" 'ERROR'
+        }
     } else {
         Write-Log 'No backup found to restore.' 'ERROR'
     }
     $state.SkipVersions = @($state.SkipVersions) + ('v' + $state.PendingTo)
     $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
     Save-UpdateState $state
-    return 'rollback'
+    if ($restored) { return 'rollback' }
+    return 'none'
 }
 
 function Confirm-UpdateHealthy {
@@ -423,7 +505,8 @@ function Get-NextUpdateCheck {
     <# When to check next. Persisted: restarting the service does not trigger a new check. #>
     param($Config, [switch]$AfterError)
     $now = Get-Date
-    if ($AfterError) { return $now.AddHours([math]::Min(1, (Get-UpdateCheckHours -Config $Config))) }
+    $hours = Get-UpdateCheckHours -Config $Config
+    if ($AfterError) { return $now.AddHours([math]::Min(1, $hours)) }
     $due = $now
     $state = Get-UpdateState
     if ($state.LastCheckUtc) {
@@ -435,7 +518,10 @@ function Get-NextUpdateCheck {
                 $last = [datetime]::Parse([string]$raw, [Globalization.CultureInfo]::InvariantCulture,
                                           [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()
             }
-            $due = $last.AddHours((Get-UpdateCheckHours -Config $Config))
+            # A last-check time more than one interval in the future (clock change, damaged
+            # file) would postpone checks for too long: treat the check as due now.
+            if ($last -gt $now.AddHours($hours)) { $due = $now }
+            else { $due = $last.AddHours($hours) }
         } catch { }
     }
     $earliest = $now.AddMinutes(2)       # let the service settle first
@@ -470,7 +556,8 @@ function Restart-RunningService {
     $stopped = 0
     $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
         Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'ProtonPortSync\.ps1' -and
-                       $_.CommandLine -notmatch '-(Once|Status|CheckUpdate|Update)\b' })
+                       $_.CommandLine -notmatch '-(Once|Status|CheckUpdate|Update|SupportBundle)\b' -and
+                       $_.CommandLine -notmatch 'Uninstall-ProtonPortSync' })
     foreach ($p in $procs) {
         try { Stop-Process -Id $p.ProcessId -Force -ErrorAction Stop; $stopped++ } catch { }
     }

@@ -5,3 +5,12 @@ ProtonPortSync.vbs
 config.json
 *.log
 *.log.old
+
+# Python caches, runtime state and lock files
+__pycache__/
+*.pyc
+status.json
+password
+*.lock
+ProtonPortSync.lock
+update-state.json

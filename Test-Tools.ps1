@@ -31,6 +31,7 @@ try {
     $script:LogLines = New-Object System.Collections.ArrayList
     function Write-Log { param([string]$Message, [string]$Level = 'INFO', [switch]$Force) [void]$script:LogLines.Add("$Level $Message") }
     function Test-LogHas { param([string]$Pattern) return (@($script:LogLines | Where-Object { $_ -match $Pattern }).Count -gt 0) }
+    function Test-HasBom { param([string]$Path) $b = [IO.File]::ReadAllBytes($Path); return ($b.Length -ge 3 -and $b[0] -eq 0xEF -and $b[1] -eq 0xBB -and $b[2] -eq 0xBF) }
     $script:Version = '9.9.9'
 
     . (Join-Path $PSScriptRoot 'ProtonPortSync.Tools.ps1')
@@ -53,6 +54,10 @@ try {
     Assert-That ($j.version -eq '9.9.9' -and $raw1 -match '"updatedUtc":\s*"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"') 'version and ISO timestamp are present'
     Assert-That ($raw1 -match '"lastPortChangeUtc":\s*"2026-01-01T00:00:00Z"') 'last port change is present'
     Assert-That (-not (Test-Path -LiteralPath "$sf.tmp")) 'no temp file left behind'
+    $sb = [IO.File]::ReadAllBytes($sf)
+    Assert-That ((-not (Test-HasBom $sf)) -and ($sb[0] -eq 0x7B)) 'status.json is UTF-8 without a byte-order mark (starts with an opening brace)'
+    Write-Utf8File -Path (Join-Path $tmp 'bom-check.txt') -Text 'ok'
+    Assert-That (([IO.File]::ReadAllBytes((Join-Path $tmp 'bom-check.txt')) -join ',') -eq '111,107') 'Write-Utf8File writes no byte-order mark'
     Start-Sleep -Milliseconds 1100
     Write-StatusFile -Config $cfgBase -Cycle (New-Cycle) -Path $sf
     Assert-That ((Get-Content -LiteralPath $sf -Raw) -eq $raw1) 'unchanged state is not rewritten'
@@ -92,14 +97,14 @@ try {
     Assert-That ($script:HookCalls.Count -eq 0 -and (Test-LogHas 'unsupported file type')) 'unsupported file type is refused'
 
     Invoke-PortChangeHook -Config (New-HookCfg ('"' + $hookCmd + '"')) -OldPort 40000 -NewPort 51820
-    Assert-That ($script:HookCalls.Count -eq 1 -and $script:HookCalls[0] -like 'cmd.exe|/d /c*notify.cmd*') 'a quoted .cmd path runs through cmd.exe'
+    Assert-That ($script:HookCalls.Count -eq 1 -and $script:HookCalls[0] -like '*cmd.exe|/d /c*notify.cmd*') 'a quoted .cmd path runs through cmd.exe'
     Assert-That ($script:HookEnv.Event -eq 'port_changed' -and $script:HookEnv.New -eq '51820' -and $script:HookEnv.Old -eq '40000' -and $script:HookEnv.Ver -eq '9.9.9') 'port information is passed in environment variables'
     Assert-That (-not $env:PPS_NEW_PORT -and -not $env:PPS_EVENT) 'environment variables are removed afterwards'
     Assert-That (Test-LogHas 'OnPortChange: ran') 'success is logged'
 
     $script:HookCalls.Clear(); $script:LogLines.Clear()
     Invoke-PortChangeHook -Config (New-HookCfg $hookPs1) -OldPort 1 -NewPort 2
-    Assert-That ($script:HookCalls[0] -like 'powershell.exe|-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "*notify.ps1"') 'a .ps1 hook runs hidden in a fresh PowerShell'
+    Assert-That ($script:HookCalls[0] -like '*powershell.exe|-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "*notify.ps1"') 'a .ps1 hook runs hidden in a fresh PowerShell'
     $script:HookExit = 3; $script:LogLines.Clear()
     Invoke-PortChangeHook -Config (New-HookCfg $hookCmd) -OldPort 1 -NewPort 2
     Assert-That (Test-LogHas 'exited with code 3') 'a failing hook is reported'
@@ -157,8 +162,10 @@ try {
     Invoke-PortCheckIfDue -Config $pc -Cycle (New-Cycle -VpnPort 40404 -QbtPort 40404) -Now $t0.AddMinutes(61)
     Assert-That ($null -eq $script:PortReachable) 'a new port resets the result until it is checked again'
     $n = $script:CheckedUrls.Count
+    $script:PortReachable = $true; $script:PortCheckedUtc = '2026-06-01T12:00:00Z'
     Invoke-PortCheckIfDue -Config $pc -Cycle (New-Cycle -InSync $false) -Now $t0.AddMinutes(200)
     Assert-That ($script:CheckedUrls.Count -eq $n) 'nothing is checked while not in sync'
+    Assert-That (($null -eq $script:PortReachable) -and ($null -eq $script:PortCheckedUtc)) 'out of sync clears the stored result, so status.json cannot show a stale reachable flag'
 
     # =========================================================================
     Write-Host 'Health checks'
@@ -189,6 +196,8 @@ try {
     Assert-That ((Has $r 'ERROR' 'rejected the username') -and (HintOf $r 'rejected') -match 'Setup') 'wrong password: points to Setup'
     $r = Get-HealthChecks -Snap (New-Snap @{ QbtOk = $false; QbtPort = $null; InSync = $false; QbtError = 'qBittorrent has banned this IP (403)' }) -Config $cfgBase
     Assert-That ((Has $r 'ERROR' 'banned') -and (HintOf $r 'banned') -match 'Restart qBittorrent') 'banned: restart qBittorrent'
+    $r = Get-HealthChecks -Snap (New-Snap @{ QbtOk = $false; QbtPort = $null; InSync = $false; QbtError = 'qBittorrent denied the request (HTTP Forbidden, not a ban).' }) -Config $cfgBase
+    Assert-That ((-not (Has $r 'ERROR' 'banned')) -and (Has $r 'ERROR' 'denied the request')) 'a plain 403 is reported as a generic failure, not as a ban'
     $r = Get-HealthChecks -Snap (New-Snap @{ QbtOk = $false; QbtPort = $null; InSync = $false; QbtError = 'weird failure' }) -Config $cfgBase
     Assert-That (Has $r 'ERROR' 'weird failure') 'unknown error is passed through'
     $r = Get-HealthChecks -Snap (New-Snap @{ RandomPort = $true }) -Config $cfgBase
@@ -212,7 +221,14 @@ try {
     $fakeProfile = Join-Path $tmp 'userprofile'
     $savedProfile = $env:USERPROFILE; $env:USERPROFILE = $fakeProfile
     Assert-That ((ConvertTo-MaskedText -Text "$fakeProfile\Scripts\hook.cmd") -eq '%USERPROFILE%\Scripts\hook.cmd') 'the profile path is replaced'
+    Assert-That ((ConvertTo-MaskedText -Text ($fakeProfile.ToUpper() + '\Scripts\hook.cmd')) -eq '%USERPROFILE%\Scripts\hook.cmd') 'the profile path is replaced in any letter case'
     $env:USERPROFILE = $savedProfile
+    $u1 = ConvertTo-MaskedText -Text 'open http://nas.home.example:9090/api and http://127.0.0.1:8080/x'
+    Assert-That (($u1 -notmatch 'nas\.home\.example') -and ($u1 -match 'http://\(remote-host\):9090/api') -and ($u1 -match 'http://127\.0\.0\.1:8080/x')) 'remote hosts in URLs are masked; this computer stays readable'
+    $u2 = ConvertTo-MaskedText -Text 'http://alex:hunter2@127.0.0.1:8080/api'
+    Assert-That (($u2 -notmatch 'hunter2') -and ($u2 -notmatch 'alex:') -and ($u2 -match '\(removed\)@127\.0\.0\.1:8080/api')) 'user:password@ in URLs is removed'
+    $u3 = ConvertTo-MaskedText -Text 'peer 2001:db8:85a3::8a2e:370:7334, loopback ::1, clock 12:00:00'
+    Assert-That (($u3 -notmatch '2001:db8') -and ($u3 -match '\(ipv6\)') -and ($u3 -match '::1') -and ($u3 -match '12:00:00')) 'public IPv6 addresses are masked; ::1 and clock times stay'
 
     $remote = $cfgBase.PSObject.Copy(); $remote.WebUiUrl = 'http://nas.home.example:9090'; $remote.Username = 'alex'
     $mj = Get-MaskedConfigJson -Config $remote
@@ -236,6 +252,7 @@ try {
     Assert-That (($names -contains 'report.txt') -and ($names -contains 'config.json') -and ($names -contains 'ProtonPortSync.log') -and ($names -contains 'status.json')) "expected files are inside ($($names -join ', '))"
     $all = (Get-ChildItem -LiteralPath $x -File | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw }) -join "`n"
     Assert-That ($all -notmatch '185\.107\.44\.9') 'no public IP address anywhere in the bundle'
+    Assert-That (-not (Test-HasBom (Join-Path $x 'report.txt'))) 'bundle text files have no byte-order mark'
     Assert-That ($all -notmatch 'SECRETBLOB') 'no password material in the bundle'
     $logCopy = @(Get-Content -LiteralPath (Join-Path $x 'ProtonPortSync.log'))
     Assert-That ($logCopy.Count -eq 1000 -and $logCopy[-1] -match 'line 1500') 'only the last 1000 log lines are included'
@@ -283,6 +300,10 @@ try {
     $script:QbtThrows = 'qBittorrent rejected the username/password (401).'
     $ok = Invoke-SyncCycle -Config $live
     Assert-That ($ok -eq $false -and $script:Cycle.State -eq 'auth_failed') 'wrong password -> auth_failed'
+    $script:QbtThrows = 'qBittorrent denied the request (HTTP Forbidden, not a ban).'
+    $script:AuthFailedStamp = $null
+    $ok = Invoke-SyncCycle -Config $live
+    Assert-That ($ok -eq $false -and $script:Cycle.State -eq 'error' -and $script:Cycle.Error -match 'denied the request') 'a plain 403 is a generic error, not qbt_banned'
     $script:QbtThrows = 'qBittorrent has banned this IP (403).'
     $script:AuthFailedStamp = $null
     $ok = Invoke-SyncCycle -Config $live

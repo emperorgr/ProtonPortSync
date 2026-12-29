@@ -1,5 +1,77 @@
 # Changelog
 
+## Known limitations
+
+The Windows and macOS fixes in the entries below could not be run on those platforms by the author.
+They are verified by the CI runs and by testers. The macOS and Linux versions have been tested against
+mock qBittorrent and mock gateway servers only; a real ProtonVPN connection has not been tested yet.
+
+## 1.3.1 - unreleased
+
+### Fixed
+- The log no longer repeats identical lines (for example while the VPN is down).
+- A port number in the ProtonVPN log that is out of range or too large is skipped instead of failing the
+  cycle. Each sync cycle has its own error handler, so one unexpected error does not end the service.
+- `IntervalSeconds` in `config.json` is honoured (the `-IntervalSeconds` parameter still overrides it).
+- The update check falls back to the GitHub REST API when the release feed cannot be read.
+- A `config.json` edit made while the service runs is no longer overwritten by a stale copy: only
+  `LastAppliedPort` is saved, on a fresh copy of the file.
+- qBittorrent before 5.2: a failed login (`Fails.`) is recognised as a rejected password.
+- `-Status` does not retry a password that qBittorrent has already rejected.
+- HTTP 403 is classified: a real ban is reported as a ban, any other refusal as a refusal.
+- A watchdog start that finds the service already running exits without counting as a start attempt.
+- `status.json` is written as UTF-8 without a byte-order mark.
+- The internet port check uses TLS 1.2.
+- A `OnPortChange` hook that runs too long is stopped together with the programs it started.
+- The support bundle masks public IPv4 and IPv6 addresses, remote hosts, URL credentials and the profile path.
+- Uninstall stops only the processes started from its own folder.
+- The generated `ProtonPortSync.vbs` launcher is UTF-16, so folders with non-ASCII names work.
+
+### Added
+- `Setup -NonInteractive` for scripted setup: it never prompts, needs a password (`-Password` or
+  `PROTONPORTSYNC_PASSWORD`) and, if the ProtonVPN Logs folder is not found, `-LogDirectory`.
+- `Setup.cmd` and `Status.cmd` double-click launchers, which use full paths.
+
+### Updater hardening
+- Start attempts are counted before the settings are loaded, so a version that fails at start-up counts
+  towards its rollback.
+- A new version is confirmed only after it has run for 3 minutes and completed 3 sync cycles without an error.
+- The update state file is written atomically. An unreadable file is never overwritten, and it blocks installs.
+- Only strict `vX.Y.Z` tags count, and the skip list ignores a leading `v`.
+- The rollback restores only allow-listed file names.
+- The pending-update marker is written before any file is copied.
+- No second automatic update is installed while one is still unconfirmed.
+- Extracted files are size-capped, and Windows device names (CON, NUL, COM1 ...) are not extracted.
+- The next automatic check stays within 1 to 168 hours.
+
+## macOS 0.2.1-beta.1 - unreleased (separate from the Windows version)
+
+### Fixed
+- A port is applied only when UDP and TCP each return a valid NAT-PMP reply that matches the request, and
+  both give the same port. Refusals and malformed replies are reported, and nothing is written.
+- A gateway that answers without a usable port is reported as state `port_unverified`.
+- A missing tunnel or a refused interface is reported as `iface_missing` or `error`, with `in_sync` false.
+- The LaunchAgent passes `--config` when the settings file is not in the default place, and the
+  `PROTONPORTSYNC_*` folders that were set when `install` ran.
+- The status, settings and log files are created with mode 600.
+- The log rotates at 1 MB with one backup, and the support bundle includes `launchd.log`.
+- Proxy environment variables are ignored for Web UI calls.
+- `PROTONPORTSYNC_PASSWORD` is not passed to `on_port_change` scripts.
+
+## Linux 0.2.1-beta.1 - unreleased (separate from the Windows version)
+
+### Fixed
+- The same NAT-PMP validation as macOS: a port is applied only when UDP and TCP agree and both replies are valid.
+- The `port_unverified`, `iface_missing` and `error` states, as on macOS.
+- Tunnel detection accepts raw-IP tunnels (ARPHRD type 65534) as well as tun/tap and WireGuard devices. If
+  `ip route get` fails, the fallback uses a tunnel only when exactly one tunnel has a `10.2.x.x` address.
+- The systemd unit passes `--config` and the `PROTONPORTSYNC_*` folders set at install, and uses `Restart=on-failure`.
+- `setup` without a terminal and without a keyring stops unless `--password-file` is given, so no plaintext
+  password file is created silently.
+- `uninstall --purge` deletes only the files the tool creates, and refuses to touch `/` or the home folder.
+- The status, settings and log files are created with mode 600; the log rotates at 1 MB with one backup.
+- Proxy environment variables are ignored for Web UI calls.
+
 ## 1.3.0 - 2026-11-28
 
 ### Added
@@ -58,7 +130,7 @@ Same additions as Windows 1.3.0, in both Python versions ([`macos/`](macos/READM
 - **`on_port_change` hook**: your own script runs after a port change; ports passed in `PPS_*` environment variables.
 - **Optional port reachability check** (`port_check`, off by default; `setup` asks, or `--port-check` / `--no-port-check`).
 - **`support-bundle`** command: zip with checks, recent log, settings and status, with user name, public IPs and home path removed.
-- 26 new tests per platform (the hook is tested with real scripts).
+- 23 new tests per platform in `tests/test_extras.py` (the hook is tested with real scripts).
 
 ## Linux 0.1.0-beta.1 - 2026-11-26 (separate from the Windows version)
 

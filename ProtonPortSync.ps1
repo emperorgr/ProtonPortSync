@@ -25,7 +25,8 @@
     with public IP addresses removed, to attach to a bug report. Saved on your Desktop.
 
 .PARAMETER IntervalSeconds
-    Poll interval for the background loop. Default 20.
+    Poll interval for the background loop, in seconds (minimum 5). When omitted, the
+    IntervalSeconds value in config.json is used (20 if that is missing too).
 
 .PARAMETER CheckUpdate
     Check GitHub for a newer release and report it, without installing.
@@ -43,7 +44,7 @@
 [CmdletBinding()]
 param(
     [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA 'ProtonPortSync\config.json'),
-    [int]$IntervalSeconds = 20,
+    [int]$IntervalSeconds = 0,
     [switch]$Once,
     [switch]$Status,
     [switch]$CheckUpdate,
@@ -54,7 +55,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 
-$script:Version = '1.3.0'
+$script:Version = '1.3.1'
 
 # Self-updater (optional: the engine works without this file).
 $script:InstallDir = $PSScriptRoot
@@ -205,10 +206,6 @@ function ConvertFrom-ProtonTimestamp {
     param([string]$Value)
     # e.g. 2026-11-20T16:27:37.103Z  -> UTC DateTime
     $clean = $Value.Trim()
-    if ($clean -match '\.(\d{1,7})Z$') {
-        # .NET accepts max 7 fractional digits; Proton logs 3, keep it safe anyway
-        $clean = $clean -replace '\.(\d{1,7})Z$', '.$1Z'
-    }
     return [datetime]::Parse($clean, [Globalization.CultureInfo]::InvariantCulture,
                              [Globalization.DateTimeStyles]'AdjustToUniversal,AssumeUniversal')
 }
@@ -243,8 +240,10 @@ function Get-ProtonReservedPort {
             if (-not $m.Success) { continue }
 
             try { $ts = ConvertFrom-ProtonTimestamp $m.Groups[1].Value } catch { continue }
-            $ext = [int]$m.Groups[2].Value
-            $int = [int]$m.Groups[3].Value
+            # TryParse, not a cast: a huge number must skip this line, not throw.
+            $ext = 0; $int = 0
+            if (-not [int]::TryParse($m.Groups[2].Value, [ref]$ext)) { continue }
+            if (-not [int]::TryParse($m.Groups[3].Value, [ref]$int)) { continue }
             if ($ext -lt 1 -or $ext -gt 65535) { continue }
 
             if (-not $best -or $ts -gt $best.TimestampUtc) {
@@ -320,7 +319,6 @@ function Send-NatPmpRequest {
         ExternalIp = $null
         InternalPort = 0
         ExternalPort = 0
-        Lifetime = 0
     }
 
     if ($Opcode -eq 0) {
@@ -329,8 +327,6 @@ function Send-NatPmpRequest {
     elseif ($resp.Length -ge 16) {
         $out.InternalPort = ([int]$resp[8]  -shl 8) -bor [int]$resp[9]
         $out.ExternalPort = ([int]$resp[10] -shl 8) -bor [int]$resp[11]
-        $out.Lifetime     = ([int]$resp[12] -shl 24) -bor ([int]$resp[13] -shl 16) -bor
-                            ([int]$resp[14] -shl 8)  -bor [int]$resp[15]
     }
     return $out
 }
@@ -371,9 +367,10 @@ function New-QbtSession {
         * CSRF: WebApplication::isCrossOriginRequest() returns false when BOTH the
           Origin and Referer headers are absent ("lets be permissive here"), which is
           the supported path for Web API clients. Sending a header risks a mismatch.
-        * Login success: AuthController::loginAction() calls setStatus(Ok) with no
-          result, so modern qBittorrent replies HTTP 200 with an EMPTY body. Older
-          versions replied "Ok." - both are accepted here.
+        * Login success: qBittorrent 5.2.0 and later reply 204 with an empty body; older
+          versions reply 200 with "Ok.". This code does not depend on the status code:
+          a body that is not "Fails." is accepted, then /app/version confirms the session.
+        * Login failure before qBittorrent 5.2: HTTP 200 with the body "Fails.".
         * Wrong password: HTTP 401. Too many failures: HTTP 403 "banned".
     #>
     param($Config)
@@ -407,11 +404,14 @@ function New-QbtSession {
             if ($text -match 'banned') {
                 throw 'qBittorrent has banned this IP after repeated failed logins. Restart qBittorrent (clears the in-memory ban) or wait for the ban to expire.'
             }
-            throw "qBittorrent refused the request (403). $text"
+            throw "qBittorrent denied the request (HTTP Forbidden, not a ban). $text"
         }
         throw "qBittorrent WebAPI unreachable: $($_.Exception.Message)"
     }
 
+    if ($resp.Content -match '^\s*Fails') {
+        throw 'qBittorrent rejected the username/password (login returned Fails).'
+    }
     if ($resp.Content -and ($resp.Content -notmatch '^Ok\.')) {
         throw "Unexpected login response from qBittorrent: '$($resp.Content)'"
     }
@@ -490,12 +490,12 @@ function Invoke-SyncCycle {
     if (-not $verify.Ok) {
         if (-not $fresh) {
             $script:Cycle.State = 'port_unverified'
-            Write-Log ("Port {0} could not be verified (TCP={1} UDP={2}) and the log entry is {3}s old. Skipping." -f
-                       $found.Port, $verify.Tcp, $verify.Udp, $age) 'WARN'
+            Write-Log ("Port {0} could not be verified (TCP={1} UDP={2}) and the log entry is stale. Skipping." -f
+                       $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
             return $false
         }
-        Write-Log ("Port {0} not confirmed by NAT-PMP (TCP={1} UDP={2}); log entry is fresh ({3}s). Proceeding." -f
-                   $found.Port, $verify.Tcp, $verify.Udp, $age) 'WARN'
+        Write-Log ("Port {0} not confirmed by NAT-PMP (TCP={1} UDP={2}); log entry is fresh. Proceeding." -f
+                   $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
     }
 
     if ($script:LastDetectedPort -ne $found.Port) {
@@ -561,7 +561,15 @@ function Invoke-SyncCycle {
 
         if ($Config.LastAppliedPort -ne $found.Port) {
             $Config.LastAppliedPort = $found.Port
-            Save-Config -Config $Config
+            # Save only this field, on a fresh copy of config.json, so a Setup change made
+            # while the loop was running is not overwritten with this stale copy.
+            try {
+                $freshConfig = Get-Config
+                $freshConfig.LastAppliedPort = $found.Port
+                Save-Config -Config $freshConfig
+            } catch {
+                Write-Log "Could not save LastAppliedPort: $($_.Exception.Message)" 'WARN'
+            }
         }
         $script:Cycle.State = 'in_sync'
         $script:Cycle.InSync = $true
@@ -585,7 +593,7 @@ function Invoke-SyncCycle {
         elseif ($msg -match 'Unexpected login') {
             Write-Log $msg 'ERROR'
         }
-        elseif ($msg -match 'unreachable|Unable to connect|refused|timed out') {
+        elseif ($msg -match 'unreachable|Unable to connect|timed out') {
             $script:Cycle.State = 'qbt_unreachable'
             Write-Log $msg 'WARN'
         }
@@ -599,6 +607,25 @@ function Invoke-SyncCycle {
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
+
+function Test-AuthFailedFromStatusFile {
+    <# True when status.json says auth_failed and config.json has not changed since it was
+       written. -Status then reports that instead of logging in again (each failed login
+       counts towards qBittorrent's ban). Any problem here means: not blocked. #>
+    param($Config)
+    try {
+        if (-not $script:ToolsLoaded) { return $false }
+        $sfPath = Get-StatusFilePath -ConfigPath $ConfigPath
+        if (-not $sfPath -or -not (Test-Path -LiteralPath $sfPath)) { return $false }
+        $sf = Get-Content -LiteralPath $sfPath -Raw | ConvertFrom-Json
+        if (-not $sf -or ([string]$sf.state -ne 'auth_failed')) { return $false }
+        $cfgTime = (Get-Item -LiteralPath $ConfigPath).LastWriteTimeUtc
+        $sfTime  = (Get-Item -LiteralPath $sfPath).LastWriteTimeUtc
+        return ($cfgTime -le $sfTime)
+    } catch {
+        return $false
+    }
+}
 
 function Get-StatusSnapshot {
     <# Gathers everything -Status and -SupportBundle report on (talks to the VPN gateway and qBittorrent). #>
@@ -616,6 +643,9 @@ function Get-StatusSnapshot {
         $snap.Verify = Test-PortForwarded -Config $Config -Port $found.Port
     }
     try {
+        if (Test-AuthFailedFromStatusFile -Config $Config) {
+            throw 'qBittorrent rejected the username or password (not retried; re-run Setup).'
+        }
         $qbt = New-QbtSession -Config $Config
         $cur = Get-QbtListenPort -Qbt $qbt
         $snap.QbtOk = $true
@@ -675,6 +705,31 @@ function Show-Status {
 
 function Invoke-Main {
     try {
+        # Background service: take the single-instance mutex and count this start attempt
+        # BEFORE loading the config, so a start that fails on a bad config still counts
+        # towards the rollback of a new version. A start that loses the mutex race is not
+        # a start attempt and exits quietly.
+        $mutex = $null
+        if (-not ($Status -or $SupportBundle -or $CheckUpdate -or $Update -or $Once)) {
+            $mutex = New-Object System.Threading.Mutex($false, 'Global\ProtonPortSync')
+            $acquired = $false
+            try {
+                $acquired = $mutex.WaitOne(0)
+            }
+            catch [System.Threading.AbandonedMutexException] {
+                # The previous instance was killed while holding the mutex. We now own it,
+                # so this is the normal watchdog-restart path, not an error.
+                $acquired = $true
+            }
+            if (-not $acquired) {
+                Write-Log 'Another instance is already running. Exiting.' 'INFO'
+                return
+            }
+            if ($script:UpdaterLoaded) {
+                try { [void](Register-UpdateStartAttempt) } catch { }
+            }
+        }
+
         $config = Get-Config
 
         if ($Status) {
@@ -721,22 +776,10 @@ function Invoke-Main {
         }
 
         # --- background loop -----------------------------------------------
-        $mutex = New-Object System.Threading.Mutex($false, 'Global\ProtonPortSync')
-        $acquired = $false
-        try {
-            $acquired = $mutex.WaitOne(0)
-        }
-        catch [System.Threading.AbandonedMutexException] {
-            # The previous instance was killed while holding the mutex. We now own it,
-            # so this is the normal watchdog-restart path, not an error.
-            $acquired = $true
-        }
-        if (-not $acquired) {
-            Write-Log 'Another instance is already running. Exiting.' 'WARN'
-            return
-        }
-
-        $interval = if ($IntervalSeconds -gt 0) { $IntervalSeconds } else { [int]$config.IntervalSeconds }
+        # Parameter first, then config.json, then 20 seconds.
+        $interval = 20
+        if ($IntervalSeconds -gt 0) { $interval = $IntervalSeconds }
+        elseif ([int]$config.IntervalSeconds -gt 0) { $interval = [int]$config.IntervalSeconds }
         if ($interval -lt 5) { $interval = 5 }
 
         Write-Log "ProtonPortSync $script:Version started (interval ${interval}s, WebUI $($config.WebUiUrl))."
@@ -757,14 +800,29 @@ function Invoke-Main {
                 $nextUpdateCheck = Get-NextUpdateCheck -Config $config
             } catch {
                 Write-Log "Update bookkeeping failed: $($_.Exception.Message)" 'WARN'
+                # Never leave automatic checks disabled because of a bookkeeping error.
+                $nextUpdateCheck = (Get-Date).AddHours(1)
             }
         }
 
-        $startedAt = Get-Date
+        # Probation is timed with a stopwatch, which is not affected by wall-clock changes.
+        $probation = [System.Diagnostics.Stopwatch]::StartNew()
+        $script:SuccessfulCycles = 0
         $lastHeartbeat = Get-Date
         while ($true) {
             try { $config = Get-Config } catch { }   # keep the last good config if the file is mid-write
-            $inSync = Invoke-SyncCycle -Config $config
+            $inSync = $false
+            try {
+                $inSync = Invoke-SyncCycle -Config $config
+                if ($script:Cycle -and ($script:Cycle.State -notin @('error', 'qbt_banned', 'auth_failed', 'qbt_unreachable'))) {
+                    $script:SuccessfulCycles++
+                }
+            }
+            catch {
+                # An unexpected error in one cycle must not end the service.
+                if ($script:Cycle) { $script:Cycle.State = 'error'; $script:Cycle.Error = $_.Exception.Message }
+                Write-Log "Sync cycle failed: $($_.Exception.Message)" 'ERROR'
+            }
             if ($script:ToolsLoaded) {
                 try {
                     Invoke-PortCheckIfDue -Config $config -Cycle $script:Cycle
@@ -772,8 +830,9 @@ function Invoke-Main {
                 } catch { }
             }
 
-            # A freshly installed version is confirmed once it has stayed up for 3 minutes.
-            if ($updatePending -and (((Get-Date) - $startedAt).TotalMinutes -ge 3)) {
+            # A freshly installed version is confirmed once it has run for 3 minutes AND
+            # completed 3 sync cycles without an error.
+            if ($updatePending -and ($probation.Elapsed.TotalMinutes -ge 3) -and ($script:SuccessfulCycles -ge 3)) {
                 $updatePending = $false
                 try { Confirm-UpdateHealthy } catch { }
             }

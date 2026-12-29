@@ -3,11 +3,12 @@
 param(
     [int]$Port = 18080,
     [string]$StateFile = (Join-Path $env:TEMP 'pps-mock-state.json'),
+    [string]$ErrorLog = (Join-Path $env:TEMP 'pps-mock-errors.log'),
     [int]$MaxRequests = 60
 )
 
 $ErrorActionPreference = 'Stop'
-$state = @{ listen_port = 51274; random_port = $false; upnp = $true; natpmp = $false; logins = 0; last_body = '' }
+$state = @{ listen_port = 51274; random_port = $false; upnp = $true; natpmp = $false; logins = 0; set_preferences = 0; last_body = '' }
 $state | ConvertTo-Json | Set-Content -LiteralPath $StateFile -Encoding UTF8
 
 $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
@@ -83,6 +84,7 @@ while ($handled -lt $MaxRequests) {
                     $json = ($body -split '&' | Where-Object { $_ -like 'json=*' }) -replace '^json=', ''
                     $json = [uri]::UnescapeDataString(($json -replace '\+',' '))
                     $state.last_body = $json
+                    $state.set_preferences++
                     $obj = $json | ConvertFrom-Json
                     if ($null -ne $obj.listen_port) { $state.listen_port = [int]$obj.listen_port }
                     $payload = ''
@@ -104,7 +106,12 @@ while ($handled -lt $MaxRequests) {
         $stream.Flush()
         $handled++
     }
-    catch { }
+    catch {
+        # Logged, not swallowed: a failed request would otherwise look like a silent engine bug.
+        $msg = '{0} handler error: {1} (line {2})' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $_.Exception.Message, $_.InvocationInfo.ScriptLineNumber
+        try { Add-Content -LiteralPath $ErrorLog -Value $msg -Encoding UTF8 } catch { }
+        [Console]::Error.WriteLine($msg)
+    }
     finally { $client.Close() }
 }
 $listener.Stop()

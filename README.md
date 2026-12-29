@@ -44,11 +44,13 @@ ProtonVPN client log  ──►  port discovery   (client-logs*.txt, newest "Por
 
 Safety rails:
 
-* The port is only applied if NAT-PMP confirms it **or** the log entry is fresh
-  (<5 min), so a disconnected VPN never pushes a stale port.
+* The port is applied when NAT-PMP confirms it. If the gateway does not confirm it, the port is
+  still applied while the ProtonVPN log entry is **fresh** (under 5 minutes old), with a warning in
+  the log. A stale entry that NAT-PMP does not confirm is skipped (state `port_unverified`), so a
+  disconnected VPN does not push an old port.
 * If qBittorrent already listens on the correct port, nothing is written (idempotent).
 * `random_port` in qBittorrent is reported as a warning, because it would fight the sync.
-* Repeated identical errors are not spammed into the log.
+* Repeated identical log lines are written once, so a steady state does not flood the log.
 
 ### qBittorrent API quirks handled
 
@@ -57,18 +59,22 @@ Both were verified against the qBittorrent 5.2.3 source, not guessed:
 * **Login returns HTTP 200 with an empty body** on success (`AuthController::loginAction`
   calls `setStatus(Ok)` without a result). Older builds returned the literal `Ok.`.
   The tool accepts both and then *proves* the session by calling an authenticated endpoint.
+  qBittorrent versions before 5.2 answer a failed login with HTTP 200 and the body `Fails.`; the
+  tool recognises that as a rejected password.
 * **No `Origin`/`Referer` headers are sent.** `WebApplication::isCrossOriginRequest()`
   explicitly returns `false` when both are absent ("lets be permissive here" — the
   supported path for Web API clients). Supplying them can trigger an origin mismatch.
 
 ## Setup (one time)
 
+Either **double-click `Setup.cmd`** in the project folder, or run in PowerShell:
+
 ```powershell
 cd ProtonPortSync
 powershell -ExecutionPolicy Bypass -File .\ProtonPortSync.Setup.ps1 -RegisterStartup
 ```
 
-You will be asked for:
+You will be asked for (the ProtonVPN Logs folder only if it is not found automatically):
 
 | Prompt        | Default                     |
 |---------------|-----------------------------|
@@ -76,21 +82,55 @@ You will be asked for:
 | Username      | `admin`                     |
 | Password      | *(hidden input)*            |
 
+After the login test, Setup asks whether to install updates automatically (default: yes) and whether
+to enable the internet port check (default: no). Both questions can be answered in advance with the
+switches below.
+
 The password is encrypted with **Windows DPAPI (CurrentUser)** — it is readable only
 by your Windows account on this machine, never stored in plaintext.
 
 `-RegisterStartup` installs a hidden logon task (`ProtonPortSync`) that starts the
-service in the background. Omit it to run manually.
+service in the background. Omit it to run manually. `Setup.cmd` always passes `-RegisterStartup`.
 
-Non-interactive alternative (the password is read from an environment variable so it
-does not end up in your shell history):
+### Setup switches
+
+| Switch | Meaning |
+|---|---|
+| `-WebUiUrl`, `-Username` | Web UI address and user name (defaults `http://127.0.0.1:8080`, `admin`). |
+| `-Password` | Password on the command line. It works, but Setup warns that other processes can see it and that it can end up in shell history. Prefer the prompt or `$env:PROTONPORTSYNC_PASSWORD`. |
+| `-LogDirectory` | The ProtonVPN Logs folder, when it is not found automatically. |
+| `-RegisterStartup` | Install the hidden logon task and its 10-minute watchdog, and start it. |
+| `-SkipTest` | Save without testing the login first. |
+| `-NonInteractive` | Never prompt (see below). |
+| `-AutoUpdate` / `-NoAutoUpdate` | Answer the automatic-update question without asking. |
+| `-PortCheck` / `-NoPortCheck` | Answer the internet port check question without asking. |
+
+**`-NonInteractive`** is for scripts and unattended setup:
+
+* It needs a password: pass `-Password`, or set `$env:PROTONPORTSYNC_PASSWORD`. Without one Setup
+  stops with `No password: pass -Password or set $env:PROTONPORTSYNC_PASSWORD (-NonInteractive does not prompt).`
+* If the ProtonVPN Logs folder is not found automatically, pass `-LogDirectory`. Otherwise Setup stops with
+  `ProtonVPN Logs folder not found. Pass it with -LogDirectory (-NonInteractive does not prompt).`
+* A failed login test stops Setup (there is no "save anyway" question).
+* Defaults: automatic updates **on** and the port check **off**, unless `-NoAutoUpdate` or `-PortCheck`
+  say otherwise. Earlier answers in `config.json` are not kept for these two settings.
 
 ```powershell
 $env:PROTONPORTSYNC_PASSWORD = 'yourpass'
-.\ProtonPortSync.Setup.ps1 -WebUiUrl http://127.0.0.1:8080 -Username admin -RegisterStartup
+.\ProtonPortSync.Setup.ps1 -NonInteractive -WebUiUrl http://127.0.0.1:8080 -Username admin -RegisterStartup
 ```
 
-`-Password 'yourpass'` still works, but Setup warns that it can be recorded in history.
+The environment variable keeps the password off the process command line. The line that sets it
+is still typed, though, and PowerShell may keep it in its history (PSReadLine). After the run, remove
+the variable with `Remove-Item Env:PROTONPORTSYNC_PASSWORD` and delete that line from the history file
+shown by `(Get-PSReadLineOption).HistorySavePath`.
+
+### Double-click launchers
+
+* **`Setup.cmd`** runs Setup with `-RegisterStartup` and waits for a key before closing.
+* **`Status.cmd`** runs `-Status` and waits for a key before closing.
+
+Both start the scripts in the folder they are in, using the full path, so they work wherever the folder is.
 
 ## Updating
 
@@ -103,29 +143,41 @@ touched, and nothing needs to be set up again.
 
 How it stays safe:
 
-* Only plain `vX.Y.Z` releases count. Pre-releases (`v1.3.0-beta.1`) and the macOS test
-  builds (`macos-v...`) are ignored.
-* Before anything is replaced, every downloaded script must parse and the version inside
-  must match the release. A bad download changes nothing.
-* The current files are backed up first (`%LOCALAPPDATA%\ProtonPortSync\backup\<version>`).
-  If the new version fails to start 3 times in a row it is **rolled back automatically** and
-  that version is skipped from then on.
-* Only a fixed list of file names in the project folder is replaced - never anything else.
+* **Only tags of the form `vX.Y.Z` count**: a lowercase `v`, three numbers, nothing after them.
+  Pre-releases (`v1.3.0-beta.1`), tags without the `v` and the macOS test builds (`macos-v...`) are ignored.
+* The public release feed is read first, the REST API is the fallback. The REST API skips releases
+  that GitHub marks as pre-release. The feed does not carry that flag, so there the **tag is the only
+  rule**: a release marked as pre-release but tagged `vX.Y.Z` is picked up.
+* Only a fixed list of file names is taken from the archive (the scripts, `*.cmd`, the README,
+  CHANGELOG, LICENSE). Paths inside the zip are never used, Windows device names are skipped, and the
+  extracted files are capped at 5 MB.
+* Before anything is replaced, every staged `.ps1` must parse, and the version inside
+  `ProtonPortSync.ps1` must equal the release tag. A bad download changes nothing.
+* The update is recorded as **pending before the first file is copied**. The current files are backed
+  up first to `%LOCALAPPDATA%\ProtonPortSync\backup\<version>`. Only the **3 newest backups** are kept.
+* A new version must stay running for **3 minutes** and complete **3 sync cycles** without an error to be
+  confirmed. It gets up to **3 start attempts**. If it is still unconfirmed after those, the next start
+  restores the previous files (only the allow-listed names are restored) and that version is skipped from
+  then on.
+* While an update is still unconfirmed, no second update is installed.
+* The state file `update-state.json` that holds this bookkeeping is written atomically. If it exists but
+  cannot be read, it is never overwritten, and no update is installed until it is fixed or deleted.
 * A folder that is a **git checkout** is never auto-updated (use `git pull`).
 * The log says what happened: `Updated ProtonPortSync 1.2.0 -> 1.2.1. Restarting.`
 
-**Setup asks you** whether to enable this (default: yes). Skip the question with
-`.\ProtonPortSync.Setup.ps1 -AutoUpdate` or `-NoAutoUpdate`, and re-running Setup keeps your
-earlier answer as the default.
-
-Please note this means the service runs code downloaded from this repository's releases
-(over HTTPS, with your user rights). If you do not want that, say no in Setup, or turn it off later:
+**Trust, stated plainly:** automatic updates run code that the service downloads from this repository's
+releases, over HTTPS, with your user rights. The releases are **not signed**. The checks above confirm the
+tag, the archive layout and the version number, not the author's identity by a cryptographic signature.
+If you do not want that, say no in Setup, or turn it off later with this line in
+`%LOCALAPPDATA%\ProtonPortSync\config.json`:
 
 ```json
 "AutoUpdate": false
 ```
 
-in `%LOCALAPPDATA%\ProtonPortSync\config.json` (`"UpdateCheckHours": 6` sets the interval).
+`"UpdateCheckHours": 6` sets the interval (1 to 168 hours). Setup skips the question with `-AutoUpdate`
+or `-NoAutoUpdate`; re-running Setup keeps your earlier answer as the default.
+
 Commands for doing it by hand:
 
 ```powershell
@@ -143,8 +195,9 @@ Your settings (`config.json`, the encrypted password) and the log live in
 and you do **not** need to run Setup again.
 
 1. **Get the new files.** Either `git pull` in the project folder, or download the
-   *Source code (zip)* of the latest [release](https://github.com/emperorgr/ProtonPortSync/releases/latest) and extract it over
-   the old folder (same location, overwrite when asked).
+   *Source code (zip)* of the latest [release](https://github.com/emperorgr/ProtonPortSync/releases/latest),
+   extract the zip, open the single folder inside it, and copy its contents over the old project folder
+   (overwrite when asked).
 2. **Stop the running service.** The old version keeps running from memory until you stop it.
    It is a hidden `powershell.exe`; this command stops only that one:
 
@@ -170,7 +223,7 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 ## Daily use
 
 ```powershell
-# live status: VPN IP, forwarded port, NAT-PMP confirmation, qBittorrent port
+# live status: VPN IP, forwarded port, NAT-PMP confirmation, qBittorrent port, checks
 .\ProtonPortSync.ps1 -Status
 
 # run one sync cycle (useful for testing)
@@ -179,18 +232,19 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 # run in the foreground
 .\ProtonPortSync.ps1
 
-# custom poll interval (seconds, default 20)
+# poll interval in seconds; without this option IntervalSeconds in config.json is used (default 20, minimum 5)
 .\ProtonPortSync.ps1 -IntervalSeconds 30
 
-# zip with logs and settings (secrets removed) to attach to a bug report
+# zip with logs, checks and settings (secrets removed) to attach to a bug report
 .\ProtonPortSync.ps1 -SupportBundle
 ```
 
-Log file: `%LOCALAPPDATA%\ProtonPortSync\ProtonPortSync.log` (auto-rotates at 1 MB).
+Log file: `%LOCALAPPDATA%\ProtonPortSync\ProtonPortSync.log` (rotates at 1 MB; the previous file is kept
+as `ProtonPortSync.log.old`).
 Config:   `%LOCALAPPDATA%\ProtonPortSync\config.json`.
 
-Steady state is silent on purpose (no repeated lines). A heartbeat is written every
-30 minutes so "no output" never looks like a dead service.
+Steady state is silent on purpose (no repeated lines, also none while the VPN is down). A heartbeat is
+written every 30 minutes so "no output" never looks like a dead service.
 
 ## Status, checks and extras (version 1.3.0 and newer)
 
@@ -198,13 +252,19 @@ Steady state is silent on purpose (no repeated lines). A heartbeat is written ev
 each with what to do about it, for example *"qBittorrent is not bound to a network interface"*
 (a leak risk if the VPN drops), *"random port is turned on"*, *"the VPN is connected but Proton has
 not announced a forwarded port"* (Port Forwarding is off in the Proton app), or *"cannot reach
-qBittorrent"* (Web UI switched off). It changes nothing.
+qBittorrent"* (Web UI switched off). It changes no settings (it does refresh the gateway's port mapping,
+as the service does).
+
+**`-Status` does not retry a rejected password.** If `status.json` says `auth_failed` and `config.json`
+has not changed since, `-Status` shows that and does not log in. Each failed login counts towards
+qBittorrent's ban. The check is lifted when `config.json` changes (re-run Setup).
 
 **`status.json`.** After every change the service writes `%LOCALAPPDATA%\ProtonPortSync\status.json`
-(at least every 5 minutes), handy for your own scripts, widgets or monitoring:
+(at least every 5 minutes), handy for your own scripts, widgets or monitoring. It is UTF-8 without a
+byte-order mark:
 
 ```json
-{ "version": "1.3.0", "state": "in_sync", "inSync": true, "vpnConnected": true,
+{ "version": "1.3.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
   "forwardedPort": 51820, "qbittorrentPort": 51820, "lastPortChangeUtc": "2026-11-28T09:14:02Z",
   "lastError": null, "portReachable": null, "portCheckedUtc": null, "updatedUtc": "2026-11-28T09:20:10Z" }
 ```
@@ -213,40 +273,48 @@ qBittorrent"* (Web UI switched off). It changes nothing.
 `port_unverified`, `error`. Turn it off with `"StatusFile": false` in `config.json`.
 
 **Run your own script when the port changes.** Set `OnPortChange` in `config.json` to the full path
-of a `.ps1`, `.cmd`, `.bat` or `.exe` file (use `\\` or `/` in JSON paths). It runs hidden, after qBittorrent has
-accepted a new port, and is stopped if it takes longer than 15 seconds. The details arrive as
-environment variables: `PPS_EVENT` (`port_changed`), `PPS_NEW_PORT`, `PPS_OLD_PORT`, `PPS_VERSION`.
-Example `notify.cmd`:
+of a `.ps1`, `.cmd`, `.bat` or `.exe` file (use `\\` or `/` in JSON paths). It runs hidden, after qBittorrent
+has accepted a new port, and is stopped if it takes longer than 15 seconds (together with any programs it
+started). The details arrive as environment variables: `PPS_EVENT` (`port_changed`), `PPS_NEW_PORT`,
+`PPS_OLD_PORT`, `PPS_VERSION`. Example `notify.cmd`:
 
 ```bat
 @echo off
 echo %date% %time% port %PPS_OLD_PORT% -^> %PPS_NEW_PORT% >> "%USERPROFILE%\port-changes.txt"
 ```
 
-**Optional: is the port really open?** Off by default. Setup asks, or set `"PortCheck": true`. Every
-`PortCheckMinutes` (default 30) the service asks `portcheck.transmissionbt.com` (change it with
-`PortCheckUrl`, `{port}` is replaced) whether your forwarded port answers from the internet. It only
-logs a warning and updates `status.json`; it never changes anything. "Closed" is reported after two
-closed results in a row, and a service that does not answer is never treated as "closed". Note that
-this service sees your VPN IP address and the port number.
+**Optional: is the port really open?** Off by default. Setup asks, `-PortCheck` / `-NoPortCheck` answer
+without asking, or set `"PortCheck": true`. The first check comes 2 minutes after a new port, then one
+every `PortCheckMinutes` (default 30, never less than 5). The service asks `portcheck.transmissionbt.com`
+(change it with `PortCheckUrl`, `{port}` is replaced) whether your forwarded port answers from the
+internet. It only logs a warning and updates `status.json`; it never changes anything. "Closed" is
+reported after two closed results in a row, and a service that does not answer is never treated as
+"closed". This service sees your VPN IP address and the port number.
 
-**Support bundle.** `.\ProtonPortSync.ps1 -SupportBundle` puts a zip on your Desktop with the checks,
-the last 1000 log lines, `status.json` and your settings. The password, your user name, public IP
-addresses and your Windows profile path are removed. Look inside before you share it.
+**Support bundle.** `.\ProtonPortSync.ps1 -SupportBundle` puts a zip on your Desktop with:
+
+* `report.txt`: the checks, with their hints,
+* `config.json`: settings with the password removed and the user name shown as `(set)`,
+* `status.json` and `update-state.json`,
+* the last 1000 lines of `ProtonPortSync.log` and of `ProtonPortSync.log.old`.
+
+Masked: public IPv4 and IPv6 addresses, remote hostnames (in the WebUI URL and in log text), user name and
+password inside URLs, and your profile folder paths. Private addresses such as `192.168.x.x` stay readable.
+Look inside before you share it.
 
 ## Behaviour in each situation
 
 | Situation | What happens |
 |---|---|
-| VPN reconnects with a new port | Detected from the log (≤20 s), confirmed via NAT-PMP, pushed to qBittorrent |
-| VPN disconnects | Nothing is applied; the stale-port guard stops writes once the log entry is >5 min old; resumes automatically on reconnect |
+| VPN reconnects with a new port | Detected from the log within one poll (20 s by default), confirmed via NAT-PMP, pushed to qBittorrent |
+| VPN disconnects | A stale log entry (over 5 min old) that NAT-PMP does not confirm is not applied. A fresh but unconfirmed port is applied for up to 5 minutes, with a warning. Resumes automatically on reconnect |
 | qBittorrent is closed | The service keeps running and retrying; it syncs on the first poll after qBittorrent starts |
 | qBittorrent starts with an outdated port | It loads the old port from its own config, then the service corrects it within ~20 s |
 | Windows reboot / logoff | The logon task restarts the service, which syncs within ~20 s |
 | Service process killed | A 10-minute watchdog trigger relaunches it; a global mutex makes duplicates exit instantly (a mutex left behind by the killed process is taken over cleanly) |
-| Wrong qBittorrent password (401) | Logged once, then login attempts stop so the IP cannot be banned; resumes automatically when `config.json` changes (re-run Setup) |
+| Wrong qBittorrent password (401) | Logged once. The service stops after the first rejection, so qBittorrent's ban counter is not fed. It tries again only after `config.json` is edited (re-run Setup) or the service restarts |
 | You edit `config.json` | Picked up on the next poll, no restart needed |
-| A new GitHub release appears | Installed automatically within about 6 hours, service restarts itself (see *Updating*); rolled back if it cannot start |
+| A new GitHub release appears | Installed automatically within about 6 hours, and the service restarts itself (see *Updating*); rolled back if the new version cannot stay running |
 
 The only hard requirement is that the service is running. It starts at logon and is
 supervised by the watchdog, so in normal use nothing else is needed.
@@ -279,6 +347,8 @@ its Web UI and never touches its files or folder.
 .\Test-Tools.ps1       # status.json, OnPortChange hook, port check, health checks, support bundle
 ```
 
+The CI workflow runs the updater and tools tests on Windows PowerShell 5.1.
+
 Sample passing output:
 
 ```
@@ -297,18 +367,21 @@ PASS: second run was a no-op (idempotent)
 .\Uninstall-ProtonPortSync.ps1
 ```
 
-Removes the logon task, the hidden launcher and any running instance. The config
-folder is left in place; delete `%LOCALAPPDATA%\ProtonPortSync` to remove it too.
+Removes the logon task, the hidden launcher (`ProtonPortSync.vbs`) and any running instance started from
+this folder. The config folder is left in place; delete `%LOCALAPPDATA%\ProtonPortSync` to remove it too.
 
 ## Troubleshooting
 
-| Symptom | Cause / fix |
+| Symptom (log text) | Cause / fix |
 |---|---|
-| `ProtonVPN log directory not found` | Re-run Setup and pass the Logs folder, or set `LogDirectory` in config.json. |
-| `No ProtonVPN port announcement found` | VPN not connected, or port forwarding disabled in the ProtonVPN app. |
-| `NAT-PMP did not confirm` | VPN is reconnecting, or you are on a plan without port forwarding. |
-| `401/403` from qBittorrent | Wrong WebUI password (401; the service stops retrying until you re-run Setup), or the IP is banned (403). |
-| Port keeps reverting | Disable **Random port** in qBittorrent's connection settings. |
+| `ProtonVPN log directory not found.` | Re-run Setup and pass the Logs folder (`-LogDirectory`), or set `LogDirectory` in config.json. |
+| `No ProtonVPN port announcement found - is the VPN connected?` | VPN not connected, or port forwarding disabled in the ProtonVPN app. |
+| `Port N not confirmed by NAT-PMP (TCP=.. UDP=..); log entry is fresh. Proceeding.` | Warning only. The port is applied because the log entry is under 5 minutes old. If it keeps appearing, the VPN is reconnecting or your plan has no port forwarding. |
+| `Port N could not be verified (TCP=.. UDP=..) and the log entry is stale. Skipping.` | Nothing is applied. The gateway did not confirm the port and the log entry is over 5 minutes old. Reconnect the VPN, and check Port Forwarding in the Proton app. |
+| `qBittorrent rejected the username/password (401 Unauthorized).` | Wrong Web UI password. Re-run Setup; the service does not retry until `config.json` changes. |
+| `qBittorrent has banned this IP after repeated failed logins.` | HTTP 403 ban. Restart qBittorrent (this clears the in-memory ban). |
+| `qBittorrent denied the request (HTTP Forbidden, not a ban).` | Not a ban. The message ends with qBittorrent's own text; check the Web UI settings in qBittorrent. |
+| Port keeps reverting | Untick `Use random port on each start` in `Tools > Options > Connection` (the status check's hint reads `Tools > Options > Connection: untick "Use random port on each start".`). |
 
 ### If you ever get banned
 

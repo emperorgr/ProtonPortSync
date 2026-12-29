@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ '**' ]
   pull_request:
   workflow_dispatch:
 
@@ -17,6 +17,16 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: No Python cache files are tracked
+        shell: powershell
+        run: |
+          $tracked = @(git ls-files | Select-String -Pattern '__pycache__|\.pyc$')
+          if ($tracked.Count -gt 0) {
+            foreach ($m in $tracked) { Write-Host "::error::tracked Python cache file: $($m.Line)" }
+            exit 1
+          }
+          Write-Host 'No tracked __pycache__ or .pyc files.'
 
       - name: Parse every PowerShell script
         shell: powershell
@@ -75,6 +85,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: No Python cache files are tracked
+        run: |
+          if git ls-files | grep -E '__pycache__|\.pyc$'; then
+            echo "::error::Python cache files are tracked in git. Remove them with git rm --cached <file>"
+            exit 1
+          fi
+          echo "No tracked __pycache__ or .pyc files."
+
       - name: Unit and mock end-to-end tests
         working-directory: macos
         run: python3 -m unittest discover -s tests -v
@@ -94,6 +112,14 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: No Python cache files are tracked
+        run: |
+          if git ls-files | grep -E '__pycache__|\.pyc$'; then
+            echo "::error::Python cache files are tracked in git. Remove them with git rm --cached <file>"
+            exit 1
+          fi
+          echo "No tracked __pycache__ or .pyc files."
 
       - name: Unit and mock end-to-end tests
         working-directory: linux

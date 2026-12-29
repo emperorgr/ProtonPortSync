@@ -1,11 +1,15 @@
-"""Tests for the macOS ProtonPortSync: unit tests plus an end-to-end run against a
-mock qBittorrent WebAPI and a mock ProtonVPN NAT-PMP gateway, all on localhost.
+"""Tests for the macOS ProtonPortSync: parsing and interface detection, plus end-to-end runs of
+sync_cycle against a mock qBittorrent WebAPI and a mock ProtonVPN NAT-PMP gateway, all on 127.0.0.1.
 
     python3 -m unittest discover -s tests -v        (from the macos/ folder)
+
+The mocks here are shared with test_extras.py, which is identical in the macos/ and linux/ folders.
 """
 import http.server
 import json
+import logging
 import os
+import re
 import socket
 import struct
 import sys
@@ -14,6 +18,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 import protonportsync as pps  # noqa: E402
@@ -40,8 +45,72 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 """
 
 
+def patched(testcase, obj, name, value):
+    """Replace obj.name for the length of one test. The original comes back even when the test fails."""
+    patcher = mock.patch.object(obj, name, value)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    return value
+
+
+def patched_env(testcase, remove=(), **values):
+    """Set or remove environment variables for one test; os.environ is restored exactly afterwards."""
+    patcher = mock.patch.dict(os.environ, values)
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+    for name in remove:
+        os.environ.pop(name, None)
+
+
+class Capture(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append('%s %s' % (record.levelname, record.getMessage()))
+
+    def has(self, pattern):
+        return any(re.search(pattern, line) for line in self.lines)
+
+
+def capture_logs(testcase):
+    """Send the ProtonPortSync logger to a list for one test; handlers, level and propagate go back afterwards."""
+    saved = (list(pps.log.handlers), pps.log.level, pps.log.propagate)
+
+    def restore():
+        for handler in list(pps.log.handlers):
+            pps.log.removeHandler(handler)
+            if handler not in saved[0]:
+                handler.close()
+        for handler in saved[0]:
+            pps.log.addHandler(handler)
+        pps.log.setLevel(saved[1])
+        pps.log.propagate = saved[2]
+
+    testcase.addCleanup(restore)
+    for handler in list(pps.log.handlers):
+        pps.log.removeHandler(handler)
+    capture = Capture()
+    pps.log.addHandler(capture)
+    pps.log.setLevel(logging.DEBUG)
+    pps.log.propagate = False
+    return capture
+
+
+def natpmp_reply(opcode, internal=1, external=44139, lifetime=60, version=0, result=0):
+    """A NAT-PMP answer to a map request (opcode 1 = UDP, 2 = TCP), built field by field."""
+    return struct.pack('!BBHIHHI', version, 128 + opcode, result, 1000, internal, external, lifetime)
+
+
+def natpmp_refusal(opcode, result=2):
+    """The 8-byte NAT-PMP error answer: the gateway refused the request with this result code."""
+    return struct.pack('!BBHI', 0, 128 + opcode, result, 1000)
+
+
 class MockGateway(threading.Thread):
-    """Answers NAT-PMP: opcode 0 (address) and 1/2 (map UDP/TCP)."""
+    """ProtonVPN NAT-PMP stand-in on 127.0.0.1. Address (opcode 0) and map requests (1, 2) get normal
+    answers. `canned` replaces the answer for an opcode with the given bytes, or silences it (None)."""
 
     def __init__(self, port_udp=44139, port_tcp=None):
         super().__init__(daemon=True)
@@ -52,6 +121,7 @@ class MockGateway(threading.Thread):
         self.port_udp = port_udp
         self.port_tcp = port_tcp if port_tcp is not None else port_udp
         self.requests = []
+        self.canned = {}
         self.stop = False
 
     def run(self):
@@ -64,13 +134,16 @@ class MockGateway(threading.Thread):
                 return
             opcode = data[1]
             self.requests.append(data)
-            if opcode == 0:
+            if opcode in self.canned:
+                reply = self.canned[opcode]
+            elif opcode == pps.OP_ADDRESS:
                 reply = struct.pack('!BBHI', 0, 128, 0, 1000) + socket.inet_aton('203.0.113.47')
             else:
                 _v, _o, _r, internal, _sug, _life = struct.unpack('!BBHHHI', data[:12])
-                ext = self.port_udp if opcode == 1 else self.port_tcp
-                reply = struct.pack('!BBHIHHI', 0, 128 + opcode, 0, 1000, internal, ext, 60)
-            self.sock.sendto(reply, addr)
+                external = self.port_udp if opcode == pps.OP_UDP else self.port_tcp
+                reply = natpmp_reply(opcode, internal, external)
+            if reply is not None:
+                self.sock.sendto(reply, addr)
 
     def close(self):
         self.stop = True
@@ -78,14 +151,22 @@ class MockGateway(threading.Thread):
 
 
 class MockQbt:
-    """qBittorrent WebAPI v2 mock: empty-body login (5.x), cookie auth, preferences."""
+    """qBittorrent WebAPI v2 stand-in: cookie login, preferences, setPreferences. Switches:
+    ban (every login answers 403 'banned'), legacy_fails (a wrong password answers 200 'Fails.'
+    as older releases did), expire_next (the next preferences read gets a 403, as after a session
+    timeout), reject_keys (setPreferences keys that are answered OK but not applied)."""
 
     def __init__(self):
         self.prefs = {'listen_port': 51274, 'random_port': False, 'upnp': False,
                       'current_network_interface': '', 'current_interface_address': ''}
-        self.logins = 0
+        self.logins = 0            # successful logins
+        self.login_attempts = 0    # every login request
         self.failed_logins = 0
         self.set_calls = []
+        self.ban = False
+        self.legacy_fails = False
+        self.expire_next = False
+        self.reject_keys = set()
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -114,23 +195,32 @@ class MockQbt:
                 if self.path.startswith('/api/v2/app/preferences'):
                     if not self._authed():
                         return self._send(403, 'Forbidden')
+                    if outer.expire_next:
+                        outer.expire_next = False
+                        return self._send(403, 'Forbidden')
                     return self._send(200, json.dumps(outer.prefs), {'Content-Type': 'application/json'})
                 self._send(404)
 
             def do_POST(self):
                 form = self._form()
                 if self.path.startswith('/api/v2/auth/login'):
+                    outer.login_attempts += 1
+                    if outer.ban:
+                        return self._send(403, 'Your IP address has been banned after too many failed '
+                                               'authentication attempts.')
                     if form.get('username') == 'admin' and form.get('password') == 'secret':
                         outer.logins += 1
                         return self._send(200, '', {'Set-Cookie': 'SID=abc123; path=/'})
                     outer.failed_logins += 1
+                    if outer.legacy_fails:
+                        return self._send(200, 'Fails.')
                     return self._send(401, 'Fails.')
                 if self.path.startswith('/api/v2/app/setPreferences'):
                     if not self._authed():
                         return self._send(403, 'Forbidden')
                     changes = json.loads(form['json'])
                     outer.set_calls.append(changes)
-                    outer.prefs.update(changes)
+                    outer.prefs.update({k: v for k, v in changes.items() if k not in outer.reject_keys})
                     return self._send(200)
                 self._send(404)
 
@@ -180,35 +270,45 @@ class ParsingTests(unittest.TestCase):
         data = pps.build_plist('/usr/bin/python3', '/x/protonportsync.py')
         self.assertEqual(data['ProgramArguments'], ['/usr/bin/python3', '/x/protonportsync.py', 'run'])
         self.assertTrue(data['RunAtLoad'] and data['KeepAlive'])
+        self.assertEqual(data['KeepAlive'], {'SuccessfulExit': False})   # restart after a crash only
+
+    def test_launch_agent_gets_no_password(self):
+        home_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(home_dir.cleanup)
+        home = home_dir.name
+        patched_env(self, PROTONPORTSYNC_PASSWORD='s3cret-launchd-check', PROTONPORTSYNC_HOME=home)
+        env = pps.install_environment()
+        plist = pps.build_plist('/usr/bin/python3', '/x/protonportsync.py', None, env)
+        self.assertEqual(env, {'PROTONPORTSYNC_HOME': home})
+        self.assertNotIn('s3cret-launchd-check', repr(plist))
+        self.assertNotIn('PROTONPORTSYNC_PASSWORD', plist['EnvironmentVariables'])
+
+
+class MacMaskingTests(unittest.TestCase):
+    def test_local_webui_url_before_a_full_stop_is_kept(self):
+        self.assertIn('127.0.0.1:8080', pps.mask_text('Cannot reach qBittorrent at http://127.0.0.1:8080.'))
 
 
 class EndToEndTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        os.environ['PROTONPORTSYNC_HOME'] = self.tmp.name
-        os.environ['PROTONPORTSYNC_PASSWORD'] = 'secret'
-        pps.NATPMP_TIMEOUT = 0.3
-        pps.NATPMP_TRIES = 1
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
         self.gw = MockGateway()
         self.gw.start()
+        self.addCleanup(self.gw.close)
         self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
         self.config_path = os.path.join(self.tmp.name, 'config.json')
         self.cfg = dict(pps.DEFAULTS, webui_url='http://127.0.0.1:%d' % self.qbt.port,
                         nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port)
         pps.save_config(self.config_path, self.cfg)
         self.route = ROUTE_UTUN4
-        self._orig = pps.run_command
-        pps.run_command = lambda args, timeout=10: (0, self.route)
-        pps.setup_logging(quiet=True)
+        patched(self, pps, 'run_command', lambda args, timeout=10: (0, self.route))
+        self.capture = capture_logs(self)
         self.state = pps.State()
-
-    def tearDown(self):
-        pps.run_command = self._orig
-        self.gw.close()
-        self.qbt.close()
-        os.environ.pop('PROTONPORTSYNC_PASSWORD', None)
-        os.environ.pop('PROTONPORTSYNC_HOME', None)
-        self.tmp.cleanup()
 
     def cycle(self):
         return pps.sync_cycle(self.cfg, self.state, self.config_path)
@@ -248,9 +348,12 @@ class EndToEndTests(unittest.TestCase):
 
     def test_tunnel_not_found_keeps_interface_but_syncs_port(self):
         self.route = ROUTE_EN0
-        self.assertTrue(self.cycle())
+        # The port is applied, but the cycle is not in sync, so it reports False (Linux reports True here).
+        self.assertFalse(self.cycle())
         self.assertEqual(self.qbt.prefs['listen_port'], 44139)
         self.assertEqual(self.qbt.prefs['current_network_interface'], '')
+        self.assertEqual(self.state.cycle['state'], 'iface_missing')
+        self.assertFalse(self.state.cycle['in_sync'])
 
     def test_mismatched_tcp_udp_ports_are_rejected(self):
         self.gw.port_tcp = 44140
@@ -276,7 +379,7 @@ class EndToEndTests(unittest.TestCase):
     def test_qbittorrent_not_running(self):
         self.qbt.close()
         self.assertFalse(self.cycle())
-        self.qbt = MockQbt()                              # tearDown closes this one
+        self.assertEqual(self.state.cycle['state'], 'qbt_unreachable')
 
 
 if __name__ == '__main__':

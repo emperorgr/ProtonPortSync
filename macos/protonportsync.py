@@ -26,6 +26,7 @@ How it works
 """
 
 import argparse
+import collections
 import datetime
 import getpass
 import json
@@ -35,14 +36,17 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import http.client
 import http.cookiejar
 import ipaddress
 import platform
@@ -53,9 +57,8 @@ try:
 except ImportError:  # pragma: no cover - not available on Windows
     fcntl = None
 
-__version__ = '0.2.0-beta.1'
+__version__ = '0.2.1-beta.1'
 
-APP_NAME = 'ProtonPortSync'
 LABEL = 'com.github.emperorgr.protonportsync'
 KEYCHAIN_SERVICE = 'ProtonPortSync'
 
@@ -82,6 +85,14 @@ BAN_BACKOFF_SECONDS = 300
 HEARTBEAT_SECONDS = 30 * 60
 STATUS_WRITE_SECONDS = 300
 HOOK_TIMEOUT = 15
+SETTLE_SECONDS = 0.4              # pause before reading qBittorrent preferences back
+LOG_MAX_BYTES = 1024 * 1024
+MIN_INTERVAL_SECONDS = 5
+PORT_CHECK_FIRST_SECONDS = 120    # wait after a new port before the first internet check
+PORT_CHECK_CLOSED_RETRY_SECONDS = 300
+PORT_CHECK_MIN_MINUTES = 5
+PORT_CHECK_DEFAULT_MINUTES = 30
+BUNDLE_LOG_LINES = 1000
 
 PLATFORM_LABEL = 'macOS'
 QBT_OPTIONS = 'Settings'
@@ -126,6 +137,16 @@ class ConfigError(Exception):
     pass
 
 
+def read_raw_config(path):
+    """The settings exactly as stored (no defaults). Returns a dict, or None if unreadable."""
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
 def load_config(path):
     if not os.path.exists(path):
         raise ConfigError('Config not found: %s. Run "python3 protonportsync.py setup" first.' % path)
@@ -134,20 +155,35 @@ def load_config(path):
             raw = json.load(fh)
     except (OSError, ValueError) as exc:
         raise ConfigError('Cannot read %s: %s' % (path, exc))
+    if not isinstance(raw, dict):
+        raise ConfigError('config.json must contain a JSON object')
     cfg = dict(DEFAULTS)
     cfg.update(raw)
     return cfg
 
 
-def save_config(path, cfg):
-    directory = os.path.dirname(path)
+def atomic_write(path, text):
+    """Write text to path through a uniquely named temp file in the same folder: fsync, then
+    rename over the target. The file is created 0600 (mkstemp), so it is private from the start."""
+    directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
-    tmp = path + '.tmp'
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8') as fh:
-        json.dump(cfg, fh, indent=2, sort_keys=True)
-        fh.write('\n')
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=os.path.basename(path) + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_config(path, cfg):
+    atomic_write(path, json.dumps(cfg, indent=2, sort_keys=True) + '\n')
 
 
 # --------------------------------------------------------------------------- helpers
@@ -155,9 +191,8 @@ def save_config(path, cfg):
 def run_command(args, timeout=10):
     """Run a command and return (returncode, stdout). Never raises."""
     try:
-        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              timeout=timeout, universal_newlines=True)
-        return proc.returncode, proc.stdout
+        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        return proc.returncode, proc.stdout.decode('utf-8', 'replace')
     except FileNotFoundError:
         return 127, ''
     except (subprocess.TimeoutExpired, OSError):
@@ -207,26 +242,40 @@ def build_request(opcode, internal_port=0, suggested_port=0, lifetime=0):
     return struct.pack('!BBHHHI', 0, opcode, 0, internal_port, suggested_port, lifetime)
 
 
-def parse_response(data, opcode):
-    """Return the external IP (opcode 0) or (internal, external, lifetime). None if malformed."""
+def parse_response(data, opcode, internal_port=None):
+    """Return the external IP (opcode 0) or (internal, external, lifetime).
+
+    None for a short packet or a reply to another opcode. NatPmpError for a refusal (result code),
+    a non-zero version, an internal port other than the one requested, a zero external port or a
+    zero lifetime (the gateway deleted the mapping)."""
     if len(data) < 8:
         return None
-    _version, op, result = struct.unpack('!BBH', data[:4])
+    version, op, result = struct.unpack('!BBH', data[:4])
     if op != opcode + 128:
         return None
+    if version != 0:
+        raise NatPmpError('unsupported NAT-PMP version %d' % version)
     if result != 0:
-        raise NatPmpError('gateway returned result code %d' % result)
+        raise NatPmpError('gateway refused (result %d)' % result)
     if opcode == OP_ADDRESS:
         if len(data) < 12:
             return None
         return socket.inet_ntoa(data[8:12])
     if len(data) < 16:
         return None
-    return struct.unpack('!HHI', data[8:16])
+    internal, external, lifetime = struct.unpack('!HHI', data[8:16])
+    if internal_port is not None and internal != internal_port:
+        raise NatPmpError('gateway answered for internal port %d, not %d' % (internal, internal_port))
+    if external == 0:
+        raise NatPmpError('gateway returned external port 0')
+    if lifetime == 0:
+        raise NatPmpError('gateway returned a zero lifetime')
+    return internal, external, lifetime
 
 
 def natpmp_exchange(gateway, port, opcode, internal_port=0, suggested_port=0, lifetime=0):
-    """Send one request, return the parsed response or None on timeout/unreachable."""
+    """Send one request. Returns the parsed reply, or None when the gateway did not answer
+    (timeout or unreachable). Raises NatPmpError when it answered but refused or sent an invalid reply."""
     packet = build_request(opcode, internal_port, suggested_port, lifetime)
     for _ in range(NATPMP_TRIES):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -241,36 +290,51 @@ def natpmp_exchange(gateway, port, opcode, internal_port=0, suggested_port=0, li
             return None                        # network unreachable / refused: VPN is down
         finally:
             sock.close()
-        try:
-            return parse_response(data, opcode)
-        except NatPmpError as exc:
-            log.warning('NAT-PMP: %s', exc)
-            return None
+        reply = parse_response(data, opcode, internal_port)
+        if reply is None:
+            raise NatPmpError('unexpected reply from the gateway')
+        return reply
     return None
 
 
-def discover_port(cfg):
-    """Ask the gateway for the forwarded port on UDP and TCP. Returns the port or None."""
+PortLookup = collections.namedtuple('PortLookup', 'answered udp tcp port problem')
+
+
+def lookup_forwarded_port(cfg):
+    """Ask the gateway for the forwarded port on UDP and TCP and validate both answers.
+
+    answered: the gateway replied to at least one request (False = no answer at all).
+    udp, tcp: the external ports the gateway gave (None if missing).
+    port:     the port to apply, only when UDP and TCP agree and are valid; otherwise None.
+    problem:  plain-language reason when port is None ('' when port is set)."""
     gw, gp = cfg['nat_pmp_gateway'], int(cfg['nat_pmp_port'])
-    udp = natpmp_exchange(gw, gp, OP_UDP, internal_port=1, suggested_port=0, lifetime=NATPMP_LIFETIME)
+    try:
+        udp = natpmp_exchange(gw, gp, OP_UDP, internal_port=1, suggested_port=0, lifetime=NATPMP_LIFETIME)
+    except NatPmpError as exc:
+        return PortLookup(True, None, None, None, str(exc))
     if udp is None:
-        log.warning('No answer from the ProtonVPN gateway %s - is the VPN connected with port forwarding on?', gw)
-        return None
-    tcp = natpmp_exchange(gw, gp, OP_TCP, internal_port=1, suggested_port=0, lifetime=NATPMP_LIFETIME)
+        return PortLookup(False, None, None, None,
+                          'No answer from the ProtonVPN gateway %s - is the VPN connected with port forwarding on?' % gw)
+    try:
+        tcp = natpmp_exchange(gw, gp, OP_TCP, internal_port=1, suggested_port=0, lifetime=NATPMP_LIFETIME)
+    except NatPmpError as exc:
+        return PortLookup(True, udp[1], None, None, 'gateway refused the TCP mapping: %s' % exc)
     if tcp is None:
-        log.warning('Gateway answered for UDP (port %d) but not for TCP; not applying.', udp[1])
-        return None
+        return PortLookup(True, udp[1], None, None,
+                          'Gateway answered for UDP (port %d) but not for TCP; not applying.' % udp[1])
     if udp[1] != tcp[1]:
-        log.warning('Gateway returned different ports for UDP (%d) and TCP (%d); not applying.', udp[1], tcp[1])
-        return None
-    port = udp[1]
-    if not 1 <= port <= 65535:
-        return None
-    return port
+        return PortLookup(True, udp[1], tcp[1], None,
+                          'Gateway returned different ports for UDP (%d) and TCP (%d); not applying.' % (udp[1], tcp[1]))
+    if not 1 <= udp[1] <= 65535:
+        return PortLookup(True, udp[1], tcp[1], None, 'Gateway returned an out-of-range port (%d).' % udp[1])
+    return PortLookup(True, udp[1], tcp[1], udp[1], '')
 
 
 def get_public_ip(cfg):
-    ip = natpmp_exchange(cfg['nat_pmp_gateway'], int(cfg['nat_pmp_port']), OP_ADDRESS)
+    try:
+        ip = natpmp_exchange(cfg['nat_pmp_gateway'], int(cfg['nat_pmp_port']), OP_ADDRESS)
+    except NatPmpError:
+        return None
     return ip if isinstance(ip, str) else None
 
 
@@ -345,8 +409,12 @@ class Qbt:
         self.base = base_url.rstrip('/')
         self.username = username
         self.password = password
+        # What this session was made with; _connect rebuilds the client when any of it changes.
+        self.identity = (self.base, username, password)
         self.jar = http.cookiejar.CookieJar()
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        # ProxyHandler({}): WebUI is normally local, so proxy variables (http_proxy etc.) must not apply.
+        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                                  urllib.request.HTTPCookieProcessor(self.jar))
 
     def _call(self, path, data=None, login=False):
         body = None
@@ -373,7 +441,7 @@ class Qbt:
             if exc.code in (401, 403):
                 raise QbtSessionExpired('session expired (HTTP %d)' % exc.code)
             raise QbtError('qBittorrent returned HTTP %d for %s' % (exc.code, path))
-        except (urllib.error.URLError, socket.timeout, ConnectionError, OSError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, socket.timeout, ConnectionError, OSError) as exc:
             reason = getattr(exc, 'reason', exc)
             raise QbtUnreachable('qBittorrent WebAPI unreachable: %s' % reason)
 
@@ -407,6 +475,8 @@ class Qbt:
 class State:
     def __init__(self):
         self.qbt = None
+        self.password = None           # read from the Keychain again only when the settings change
+        self.password_key = None
         self.last_port = None
         self.auth_failed_stamp = None
         self.ban_until = 0.0
@@ -437,22 +507,57 @@ def _config_stamp(path):
         return None
 
 
-def _connect(cfg, state, force=False):
-    if force or state.qbt is None:
-        client = Qbt(cfg['webui_url'], cfg['username'], get_password(cfg))
+def _current_password(cfg, state, config_path):
+    """The WebUI password. The Keychain is read again only when the settings file or the user
+    name changes (or after a forced reconnect), not on every cycle."""
+    key = (_config_stamp(config_path), cfg['username'])
+    if state.password is None or state.password_key != key:
+        state.password = get_password(cfg)
+        state.password_key = key
+    return state.password
+
+
+def _connect(cfg, state, config_path, force=False):
+    """A logged-in client. Made again when forced, when there is none, or when the WebUI URL,
+    user name or password differ from the ones the current client was made with."""
+    if force:
+        state.password_key = None
+    password = _current_password(cfg, state, config_path)
+    wanted = (cfg['webui_url'].rstrip('/'), cfg['username'], password)
+    if force or state.qbt is None or state.qbt.identity != wanted:
+        client = Qbt(cfg['webui_url'], cfg['username'], password)
         client.login()
         state.qbt = client
     return state.qbt
 
 
+def persist_last_applied(config_path, port):
+    """Record last_applied_port in the settings file. The file is re-read first and only that key
+    changes, so settings edited while this cycle ran are not overwritten. Never creates the file."""
+    raw = read_raw_config(config_path)
+    if raw is None:
+        return
+    raw['last_applied_port'] = port
+    try:
+        save_config(config_path, raw)
+    except OSError:
+        pass
+
+
 def sync_cycle(cfg, state, config_path):
-    """One detection + push cycle. Returns True when qBittorrent is in sync."""
+    """One detection + push cycle. Returns True only when qBittorrent is in sync with the VPN."""
     state.cycle = new_cycle()
-    port = discover_port(cfg)
-    if port is None:
+    look = lookup_forwarded_port(cfg)
+    if not look.answered:
+        log.warning('%s', look.problem)
         state.cycle['state'] = 'vpn_down'
         return False
     state.cycle['vpn_connected'] = True
+    if look.port is None:                       # the gateway answered, but no usable port
+        log.warning('%s', look.problem)
+        state.cycle.update(state='port_unverified', error=look.problem)
+        return False
+    port = look.port
     state.cycle['forwarded_port'] = port
     if state.last_port != port:
         state.last_port = port
@@ -483,15 +588,16 @@ def sync_cycle(cfg, state, config_path):
         log.warning('WebUI URL is plain HTTP on a non-local address: the password is sent unencrypted.')
 
     try:
-        client = _connect(cfg, state)
+        client = _connect(cfg, state, config_path)
         try:
             prefs = client.preferences()
         except (QbtSessionExpired, QbtUnreachable):
             state.qbt = None                      # expired session or qBittorrent restarted
-            client = _connect(cfg, state, force=True)
+            client = _connect(cfg, state, config_path, force=True)
             prefs = client.preferences()
 
-        state.cycle['qbittorrent_port'] = int(prefs.get('listen_port', 0))
+        old_port = int(prefs.get('listen_port', 0))
+        state.cycle['qbittorrent_port'] = old_port
         if prefs.get('random_port'):
             state.warn_once('random_port', 'qBittorrent has "random_port" enabled - it will override this sync. Disable it.')
         else:
@@ -502,49 +608,59 @@ def sync_cycle(cfg, state, config_path):
         else:
             state.warned.discard('upnp')
 
+        current_iface = prefs.get('current_network_interface', '') or ''
         changes = {}
-        if int(prefs.get('listen_port', 0)) != port:
+        if old_port != port:
             changes['listen_port'] = port
-        current_iface = prefs.get('current_network_interface', '')
         if iface and current_iface != iface:
             changes['current_network_interface'] = iface
             if prefs.get('current_interface_address'):
                 changes['current_interface_address'] = ''     # a stale bound address would break the bind
 
-        if not changes:
-            where = ' via %s' % iface if iface else ''
-            log.log(OK_LEVEL, 'qBittorrent already listens on %d%s; nothing to do.', port, where)
-        else:
+        after = prefs
+        if changes:
             client.set_preferences(changes)
-            time.sleep(0.4)
+            time.sleep(SETTLE_SECONDS)
             after = client.preferences()
-            if 'listen_port' in changes:
-                if int(after.get('listen_port', 0)) != port:
-                    log.error('qBittorrent did not accept the new port (still %s).', after.get('listen_port'))
-                    state.cycle.update(state='error', qbittorrent_port=int(after.get('listen_port', 0)),
-                                       error='qBittorrent did not accept the new port.')
-                    return False
-            if 'current_network_interface' in changes and after.get('current_network_interface') != iface:
-                log.warning('qBittorrent did not accept network interface "%s" (still "%s").',
-                            iface, after.get('current_network_interface'))
+        now_port = int(after.get('listen_port', 0))
+        state.cycle['qbittorrent_port'] = now_port
+        if now_port != port:
+            log.error('qBittorrent did not accept the new port (still %s).', now_port)
+            state.cycle.update(state='error', error='qBittorrent did not accept the new port.')
+            return False
+        if 'current_network_interface' in changes and (after.get('current_network_interface') or '') != iface:
+            state.warn_once('iface_rejected', 'qBittorrent did not accept network interface "%s" (still "%s").'
+                            % (iface, after.get('current_network_interface') or ''))
+            state.cycle.update(state='error', error='qBittorrent did not accept the network interface',
+                               in_sync=False)
+            return False
+        state.warned.discard('iface_rejected')
+
+        # Everything requested was accepted from here on.
+        if changes:
             parts = []
             if 'listen_port' in changes:
-                parts.append('listen_port %s -> %d' % (prefs.get('listen_port'), port))
+                parts.append('listen_port %d -> %d' % (old_port, port))
             if 'current_network_interface' in changes:
                 parts.append('network interface "%s" -> "%s"' % (current_iface, iface))
             log.log(OK_LEVEL, 'Updated qBittorrent: %s', ', '.join(parts))
-            state.cycle['qbittorrent_port'] = int(after.get('listen_port', 0))
-            if 'listen_port' in changes:
-                state.last_port_change = _iso(time.time())
-                run_hook(cfg, int(prefs.get('listen_port', 0)), port)
-
-        state.cycle.update(state='in_sync', in_sync=True)
+        else:
+            where = ' via %s' % iface if iface else ''
+            log.log(OK_LEVEL, 'qBittorrent already listens on %d%s; nothing to do.', port, where)
+        if 'listen_port' in changes:
+            state.last_port_change = _iso(time.time())
+            run_hook(cfg, old_port, port)
         if cfg.get('last_applied_port') != port:
             cfg['last_applied_port'] = port
-            try:
-                save_config(config_path, cfg)
-            except OSError:
-                pass
+            persist_last_applied(config_path, port)
+
+        if cfg['manage_interface'] and iface is None:
+            # The port is applied, but the cycle is not in sync: status reports the same thing.
+            state.cycle.update(state='iface_missing', in_sync=False,
+                               error='Could not find the VPN tunnel interface (%s); the qBittorrent '
+                                     'network interface was not changed.' % TUNNEL_EXAMPLE)
+            return False
+        state.cycle.update(state='in_sync', in_sync=True)
         return True
 
     except QbtBanned as exc:
@@ -610,11 +726,7 @@ def write_status(cfg, state, path, force=False, now=None):
         return
     data['updatedUtc'] = _iso(now)
     try:
-        tmp = path + '.tmp'
-        with open(tmp, 'w', encoding='utf-8') as fh:
-            json.dump(data, fh, indent=2)
-            fh.write('\n')
-        os.replace(tmp, path)
+        atomic_write(path, json.dumps(data, indent=2) + '\n')
         state.status_signature = signature
         state.status_written_at = now
     except OSError:
@@ -639,17 +751,28 @@ def run_hook(cfg, old_port, new_port):
         return
     env = dict(os.environ, PPS_EVENT='port_changed', PPS_NEW_PORT=str(new_port),
                PPS_OLD_PORT=str(old_port), PPS_VERSION=__version__)
+    env.pop('PROTONPORTSYNC_PASSWORD', None)      # setup-time secret: never handed to user programs
     try:
-        proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=HOOK_TIMEOUT)
-        if proc.returncode != 0:
-            log.warning('on_port_change: %s exited with code %d.', raw, proc.returncode)
-        else:
-            log.info('on_port_change: ran %s.', raw)
-    except subprocess.TimeoutExpired:
-        log.warning('on_port_change: %s did not finish within %d seconds and was stopped.', raw, HOOK_TIMEOUT)
+        # A new session gives the hook its own process group, so a timeout can stop its children too.
+        proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as exc:
         log.warning('on_port_change: could not run %s - %s', raw, exc)
+        return
+    try:
+        code = proc.wait(timeout=HOOK_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            proc.kill()
+        proc.wait()
+        log.warning('on_port_change: %s did not finish within %d seconds and was stopped.', raw, HOOK_TIMEOUT)
+        return
+    if code != 0:
+        log.warning('on_port_change: %s exited with code %d.', raw, code)
+    else:
+        log.info('on_port_change: ran %s.', raw)
 
 
 def fetch_text(url, timeout=10):
@@ -688,15 +811,15 @@ def port_check_if_due(cfg, state, now=None):
         state.port_checked_port = port
         state.port_reachable = None
         state.port_closed_count = 0
-        state.next_port_check = now + 120
+        state.next_port_check = now + PORT_CHECK_FIRST_SECONDS
     if state.next_port_check is None:
-        state.next_port_check = now + 120
+        state.next_port_check = now + PORT_CHECK_FIRST_SECONDS
     if now < state.next_port_check:
         return
     try:
-        minutes = max(5, int(cfg.get('port_check_minutes') or 30))
+        minutes = max(PORT_CHECK_MIN_MINUTES, int(cfg.get('port_check_minutes') or PORT_CHECK_DEFAULT_MINUTES))
     except (TypeError, ValueError):
-        minutes = 30
+        minutes = PORT_CHECK_DEFAULT_MINUTES
     state.next_port_check = now + minutes * 60
     result = check_port_reachable(cfg, port)
     state.port_checked_utc = _iso(now)
@@ -710,30 +833,45 @@ def port_check_if_due(cfg, state, now=None):
             state.port_reachable = False
             log.warning('Port %d looks CLOSED from the internet. Check that qBittorrent is running and not '
                         'blocked by a firewall, and that you are on a P2P server with port forwarding on.', port)
-            state.next_port_check = now + 300       # look again soon so the status recovers quickly
+            state.next_port_check = now + PORT_CHECK_CLOSED_RETRY_SECONDS   # look again soon so the status recovers quickly
         else:
-            state.next_port_check = now + 120
+            state.next_port_check = now + PORT_CHECK_FIRST_SECONDS
     else:
         log.info('Port check service gave no usable answer; will try again later.')
 
 
-def gather_snapshot(cfg):
+def auth_failure_recorded(config_path):
+    """(True, message) when status.json (written by the service) records a rejected password and
+    config.json has not changed since. Then `status` must not try a fresh login: five bad logins ban the IP."""
+    path = status_path(config_path)
+    try:
+        with open(path, 'r', encoding='utf-8') as fh:
+            data = json.load(fh)
+        status_mtime = os.stat(path).st_mtime
+        config_mtime = os.stat(config_path).st_mtime
+    except (OSError, ValueError):
+        return False, ''
+    if not isinstance(data, dict) or data.get('state') != 'auth_failed' or config_mtime > status_mtime:
+        return False, ''
+    return True, str(data.get('lastError') or 'qBittorrent rejected the username or password.')
+
+
+def gather_snapshot(cfg, config_path=None):
     """Everything `status` and `support-bundle` report on (talks to the VPN gateway and qBittorrent)."""
-    gw, gp = cfg['nat_pmp_gateway'], int(cfg['nat_pmp_port'])
+    config_path = config_path or default_config_path()
     snap = {'version': __version__, 'webui_url': cfg['webui_url'], 'vpn_ip': get_public_ip(cfg),
             'udp': None, 'tcp': None, 'port': None, 'vpn_iface': None,
             'manage_interface': bool(cfg.get('manage_interface')),
             'qbt_ok': False, 'qbt_error': '', 'qbt_error_kind': '', 'qbt_port': None, 'qbt_iface': '',
             'random_port': False, 'upnp': False, 'in_sync': False, 'port_reachable': None}
     if snap['vpn_ip']:
-        udp = natpmp_exchange(gw, gp, OP_UDP, 1, 0, NATPMP_LIFETIME)
-        tcp = natpmp_exchange(gw, gp, OP_TCP, 1, 0, NATPMP_LIFETIME)
-        snap['udp'] = udp[1] if udp else None
-        snap['tcp'] = tcp[1] if tcp else None
-        if udp and tcp and udp[1] == tcp[1]:
-            snap['port'] = udp[1]
-    snap['vpn_iface'] = detect_vpn_interface(gw)
+        look = lookup_forwarded_port(cfg)
+        snap['udp'], snap['tcp'], snap['port'] = look.udp, look.tcp, look.port
+    snap['vpn_iface'] = detect_vpn_interface(cfg['nat_pmp_gateway'])
     try:
+        recorded, message = auth_failure_recorded(config_path)
+        if recorded:
+            raise QbtAuthError(message)
         client = Qbt(cfg['webui_url'], cfg['username'], get_password(cfg))
         client.login()
         prefs = client.preferences()
@@ -847,9 +985,56 @@ def _mask_ip(match):
     return match.group(0) if (ip.is_private or ip.is_loopback or ip.is_link_local) else 'x.x.x.x'
 
 
+_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#'\"<>]+)")
+_IPV6 = re.compile(r'(?<![0-9A-Za-z:])((?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4}))'
+                   r'(?:%[0-9A-Za-z_.-]+)?(?![0-9A-Za-z:]|\.\d)')
+_LOOPBACK_V6 = ipaddress.IPv6Address('::1')
+
+
+def _is_local_host(host):
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+_URL_TRAILING = '.,;:)'     # punctuation that ends a sentence or a bracket, not a URL
+
+
+def _mask_url(match):
+    """Keep scheme, port and (for a local host) the host; drop user name, password and any remote host.
+    Never raises: a URL that cannot be parsed is replaced as a whole."""
+    scheme, token = match.group(1), match.group(2)
+    core = token.rstrip(_URL_TRAILING)           # 'http://127.0.0.1:8080.' -> the full stop is not the port
+    trail = token[len(core):]
+    try:
+        parts = urllib.parse.urlsplit(scheme + core)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return scheme + '(redacted)' + trail
+    suffix = ':%d' % port if port else ''
+    if host and _is_local_host(host):
+        return scheme + ('[%s]' % host if ':' in host else host) + suffix + trail
+    return scheme + '(remote-host)' + suffix + trail
+
+
+def _mask_ipv6(match):
+    core = match.group(1)
+    try:
+        ip = ipaddress.IPv6Address(core)
+    except ValueError:
+        return match.group(0)                    # not an address (e.g. a clock time): leave it alone
+    return match.group(0) if ip == _LOOPBACK_V6 else '(ipv6)'
+
+
 def mask_text(text):
-    """Remove public IPv4 addresses and the home folder path from text that may be shared."""
-    text = _IPV4.sub(_mask_ip, text or '')
+    """Mask what should not be shared: URL user names and passwords, non-local WebUI hosts,
+    IPv6 addresses (except ::1), public IPv4 addresses and the home folder path."""
+    text = _URL.sub(_mask_url, str(text or ''))
+    text = _IPV6.sub(_mask_ipv6, text)
+    text = _IPV4.sub(_mask_ip, text)
     home = os.path.expanduser('~')
     if home and len(home) > 1:
         text = text.replace(home, '~')
@@ -859,12 +1044,7 @@ def mask_text(text):
 def masked_config(cfg):
     copy = dict(cfg)
     copy['username'] = '(set)' if copy.get('username') else ''
-    try:
-        parsed = urllib.parse.urlparse(str(copy.get('webui_url', '')))
-        if parsed.hostname and parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
-            copy['webui_url'] = '%s://(remote-host):%s' % (parsed.scheme, parsed.port or '')
-    except ValueError:
-        pass
+    copy['webui_url'] = mask_text(copy.get('webui_url', ''))
     return mask_text(json.dumps(copy, indent=2, sort_keys=True))
 
 
@@ -885,7 +1065,7 @@ def health_report(snap, items):
     return mask_text('\n'.join(lines) + '\n')
 
 
-def _tail(path, count=1000):
+def _tail(path, count=BUNDLE_LOG_LINES):
     try:
         with open(path, 'r', encoding='utf-8', errors='replace') as fh:
             return ''.join(fh.readlines()[-count:])
@@ -921,7 +1101,7 @@ def cmd_support_bundle(args):
     except ConfigError as exc:
         print(exc)
         return 1
-    snap = gather_snapshot(cfg)
+    snap = gather_snapshot(cfg, args.config)
     desktop = os.path.expanduser('~/Desktop')
     path = make_support_bundle(cfg, snap, args.config, desktop if os.path.isdir(desktop) else os.path.expanduser('~'))
     print('\nSupport bundle created: %s' % path)
@@ -951,6 +1131,18 @@ class DedupFilter(logging.Filter):
         return True
 
 
+class PrivateRotatingHandler(logging.handlers.RotatingFileHandler):
+    """Rotating log whose file (including the one created after a rollover) is mode 0600."""
+
+    def _open(self):
+        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.chmod(self.baseFilename, 0o600)    # a file created by an older version may be wider
+        except OSError:
+            pass
+        return os.fdopen(fd, self.mode, encoding=self.encoding)
+
+
 def setup_logging(quiet):
     for handler in list(log.handlers):
         handler.close()
@@ -961,8 +1153,8 @@ def setup_logging(quiet):
     dedupe = DedupFilter()
     try:
         os.makedirs(log_dir(), exist_ok=True)
-        fh = logging.handlers.RotatingFileHandler(os.path.join(log_dir(), 'ProtonPortSync.log'),
-                                                  maxBytes=1024 * 1024, backupCount=1, encoding='utf-8')
+        fh = PrivateRotatingHandler(os.path.join(log_dir(), 'ProtonPortSync.log'),
+                                    maxBytes=LOG_MAX_BYTES, backupCount=1, encoding='utf-8')
         fh.setFormatter(fmt)
         fh.addFilter(dedupe)
         log.addHandler(fh)
@@ -988,8 +1180,18 @@ def acquire_lock():
     try:
         fcntl.flock(_lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        _lock_handle.close()
+        _lock_handle = None
         return False
     return True
+
+
+def release_lock():
+    """Let go of the single-instance lock so a service started later can take it."""
+    global _lock_handle
+    if _lock_handle is not None:
+        _lock_handle.close()
+        _lock_handle = None
 
 
 # --------------------------------------------------------------------------- commands
@@ -1001,11 +1203,28 @@ def cmd_once(args):
     except ConfigError as exc:
         print(exc)
         return 1
+    owned = acquire_lock()
+    if not owned:
+        # The service is running. The one-off sync still goes ahead; both writers use atomic writes.
+        log.info('The background service is running; doing a one-off sync alongside it.')
     log.info('Running single sync cycle (version %s).', __version__)
     state = State()
-    ok = sync_cycle(cfg, state, args.config)
-    write_status(cfg, state, status_path(args.config), force=True)
+    try:
+        ok = sync_cycle(cfg, state, args.config)
+        write_status(cfg, state, status_path(args.config), force=True)
+    finally:
+        if owned:
+            release_lock()        # released before returning: setup may start the service right after this
     return 0 if ok else 1
+
+
+def _interval(args, cfg):
+    """Seconds between cycles: the --interval option if given, else interval_seconds from the settings."""
+    try:
+        seconds = int(args.interval or cfg['interval_seconds'])
+    except (TypeError, ValueError):
+        seconds = DEFAULTS['interval_seconds']
+    return max(MIN_INTERVAL_SECONDS, seconds)
 
 
 def cmd_run(args):
@@ -1019,15 +1238,16 @@ def cmd_run(args):
         log.error('%s', exc)
         print(exc)
         return 1
-    interval = max(5, args.interval or int(cfg['interval_seconds']))
-    log.info('ProtonPortSync %s started (interval %ds, WebUI %s).', __version__, interval, cfg['webui_url'])
+    log.info('ProtonPortSync %s started (interval %ds, WebUI %s).', __version__,
+             _interval(args, cfg), cfg['webui_url'])
     state = State()
     last_heartbeat = time.time()
     while True:
         try:
-            cfg = load_config(args.config)    # pick up edits; keep the last good config otherwise
+            cfg = load_config(args.config)    # pick up edits (interval too); keep the last good config otherwise
         except ConfigError:
             pass
+        interval = _interval(args, cfg)
         try:
             in_sync = sync_cycle(cfg, state, args.config)
         except Exception as exc:               # never let one bad cycle kill the service
@@ -1065,7 +1285,7 @@ def cmd_status(args):
         print(exc)
         return 1
     setup_logging(quiet=True)
-    snap = gather_snapshot(cfg)
+    snap = gather_snapshot(cfg, args.config)
     print()
     print('  ProtonVPN -> qBittorrent status (%s %s)' % (PLATFORM_LABEL, __version__))
     print('  ' + '-' * 40)
@@ -1093,18 +1313,32 @@ def cmd_status(args):
     return 0
 
 
-def build_plist(python, script):
+def install_environment():
+    """Folder overrides in effect at install time; the service must see the same ones."""
+    return {key: os.environ[key] for key in ('PROTONPORTSYNC_HOME', 'PROTONPORTSYNC_LOGDIR')
+            if os.environ.get(key)}
+
+
+def build_plist(python, script, config_path=None, env=None):
     out = os.path.join(log_dir(), 'launchd.log')
-    return {
+    arguments = [python, script]
+    if config_path:
+        arguments += ['--config', os.path.abspath(config_path)]
+    arguments.append('run')
+    plist = {
         'Label': LABEL,
-        'ProgramArguments': [python, script, 'run'],
+        'ProgramArguments': arguments,
         'RunAtLoad': True,
-        'KeepAlive': True,
+        # Restart after a crash, but not after a clean exit (exit 0 = another instance holds the lock).
+        'KeepAlive': {'SuccessfulExit': False},
         'ThrottleInterval': 30,
         'ProcessType': 'Background',
         'StandardOutPath': out,
         'StandardErrorPath': out,
     }
+    if env:
+        plist['EnvironmentVariables'] = dict(env)
+    return plist
 
 
 def _domain():
@@ -1131,8 +1365,10 @@ def cmd_install(args):
     python = sys.executable or '/usr/bin/python3'
     path = plist_path()
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    custom_config = os.path.abspath(args.config) != os.path.abspath(default_config_path())
     with open(path, 'wb') as fh:
-        plistlib.dump(build_plist(python, dest), fh)
+        plistlib.dump(build_plist(python, dest, args.config if custom_config else None,
+                                  install_environment()), fh)
     run_command(['/bin/launchctl', 'bootout', '%s/%s' % (_domain(), LABEL)])   # stop an old copy, ignore errors
     rc, _ = run_command(['/bin/launchctl', 'bootstrap', _domain(), path])
     if rc != 0:
@@ -1155,19 +1391,55 @@ def cmd_uninstall(args):
     if os.path.exists(installed):
         os.remove(installed)
     if args.purge:
-        username = DEFAULTS['username']
+        damaged = False
         try:
             username = load_config(args.config)['username']
         except ConfigError:
-            pass
-        if is_macos():
+            damaged = os.path.exists(args.config)
+            username = _raw_username(args.config) if damaged else DEFAULTS['username']
+        if is_macos() and username:
             delete_password(username)
-        shutil.rmtree(support_dir(), ignore_errors=True)
+        shutil.rmtree(support_dir(), ignore_errors=True)     # config.json and status.json inside it go too
         shutil.rmtree(log_dir(), ignore_errors=True)
-        print('Removed the service, settings, Keychain entry and logs.')
+        print('Removed the service, settings and logs.')
+        if damaged and is_macos():
+            if username:
+                print('The settings file could not be read, so the Keychain entry may still exist. Remove the '
+                      'item for account "%s" (service "%s") by hand in Keychain Access.' % (username, KEYCHAIN_SERVICE))
+            else:
+                print('The settings file could not be read, so its user name is unknown. Remove the "%s" item '
+                      'from Keychain Access by hand.' % KEYCHAIN_SERVICE)
+        elif is_macos():
+            print('Keychain entry removed.')
+        for path in (os.path.abspath(args.config), status_path(args.config)):
+            if os.path.exists(path) and not _inside(path, support_dir()):
+                print('Note: %s is outside %s and was not deleted. Remove it yourself if you no longer need it.'
+                      % (path, support_dir()))
     else:
         print('Removed the service. Settings and logs were kept (use --purge to delete them too).')
     return 0
+
+
+def _inside(path, folder):
+    path, folder = os.path.realpath(path), os.path.realpath(folder)
+    return os.path.commonpath([path, folder]) == folder
+
+
+def _raw_username(path):
+    """Best effort: the user name from a settings file that cannot be loaded, even when its JSON is damaged."""
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict) and isinstance(data.get('username'), str):
+            return data['username']
+    except ValueError:
+        pass
+    match = re.search(r'"username"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    return match.group(1) if match else None
 
 
 def _ask(prompt, default=''):
@@ -1185,11 +1457,10 @@ def _yes(prompt, default=True):
 def cmd_setup(args):
     setup_logging(quiet=True)
     interactive = sys.stdin.isatty()
-    cfg = dict(DEFAULTS)
     try:
-        cfg.update(load_config(args.config))
+        cfg = load_config(args.config)      # already merged with DEFAULTS
     except ConfigError:
-        pass
+        cfg = dict(DEFAULTS)
 
     print('\n== qBittorrent WebUI')
     cfg['webui_url'] = (args.url or (_ask('WebUI URL', cfg['webui_url']) if interactive else cfg['webui_url'])).rstrip('/')
@@ -1268,9 +1539,12 @@ def cmd_version(_args):
     return 0
 
 
-def cmd_print_plist(_args):
+def cmd_print_plist(args):
+    custom_config = os.path.abspath(args.config) != os.path.abspath(default_config_path())
     sys.stdout.write(plistlib.dumps(build_plist(sys.executable or '/usr/bin/python3',
-                                                os.path.join(support_dir(), 'protonportsync.py'))).decode('utf-8'))
+                                                os.path.join(support_dir(), 'protonportsync.py'),
+                                                args.config if custom_config else None,
+                                                install_environment())).decode('utf-8'))
     return 0
 
 
@@ -1280,16 +1554,22 @@ def build_parser():
     parser.add_argument('--config', default=default_config_path(), help='path to config.json')
     sub = parser.add_subparsers(dest='command')
 
-    sub.add_parser('status', help='show current state').set_defaults(func=cmd_status)
-    sub.add_parser('once', help='run one sync cycle').set_defaults(func=cmd_once)
-    run = sub.add_parser('run', help='run in the foreground')
+    def add(name, **kwargs):
+        # --config is also accepted after the subcommand; SUPPRESS keeps the top-level value when it is not given.
+        subparser = sub.add_parser(name, **kwargs)
+        subparser.add_argument('--config', default=argparse.SUPPRESS, help='path to config.json')
+        return subparser
+
+    add('status', help='show current state').set_defaults(func=cmd_status)
+    add('once', help='run one sync cycle').set_defaults(func=cmd_once)
+    run = add('run', help='run in the foreground')
     run.add_argument('--interval', type=int, default=0, help='poll interval in seconds (default 20)')
     run.set_defaults(func=cmd_run)
-    sub.add_parser('install', help='install/update the LaunchAgent').set_defaults(func=cmd_install)
-    un = sub.add_parser('uninstall', help='remove the LaunchAgent')
+    add('install', help='install/update the LaunchAgent').set_defaults(func=cmd_install)
+    un = add('uninstall', help='remove the LaunchAgent')
     un.add_argument('--purge', action='store_true', help='also delete settings, Keychain entry and logs')
     un.set_defaults(func=cmd_uninstall)
-    st = sub.add_parser('setup', help='one-time configuration')
+    st = add('setup', help='one-time configuration')
     st.add_argument('--url')
     st.add_argument('--username')
     st.add_argument('--password-stdin', action='store_true', help='read the password from stdin')
@@ -1300,9 +1580,9 @@ def build_parser():
     st.add_argument('--install', action='store_true', help='install the LaunchAgent without asking')
     st.add_argument('--no-install', action='store_true', help='do not ask about the LaunchAgent')
     st.set_defaults(func=cmd_setup)
-    sub.add_parser('support-bundle', help='zip with checks, log and settings to attach to a bug report').set_defaults(func=cmd_support_bundle)
+    add('support-bundle', help='zip with checks, log and settings to attach to a bug report').set_defaults(func=cmd_support_bundle)
     sub.add_parser('version', help='print the version').set_defaults(func=cmd_version)
-    sub.add_parser('print-plist', help='print the LaunchAgent plist (debug)').set_defaults(func=cmd_print_plist)
+    add('print-plist', help='print the LaunchAgent plist (debug)').set_defaults(func=cmd_print_plist)
     return parser
 
 

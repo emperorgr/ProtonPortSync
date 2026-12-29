@@ -6,7 +6,7 @@ by hand.
 
 > **Beta.** This version has passed automated tests against a mock qBittorrent and a mock
 > ProtonVPN gateway, but it has **not yet been run on a real Mac with real ProtonVPN**.
-> See [Help wanted](#help-wanted--what-to-report) - your test report is the point of this
+> See [Help wanted](#help-wanted---what-to-report) - your test report is the point of this
 > release.
 
 No dependencies: Python 3 standard library only.
@@ -29,8 +29,12 @@ Safety rules:
 * **It never unbinds.** If the VPN drops and no tunnel is found, qBittorrent stays bound to
   the old (now missing) interface, so torrents stop instead of leaking over your normal
   connection. It only ever switches to a *new* tunnel.
-* A port is only applied when the gateway answers **and** returns the same port for UDP and
-  TCP - so a disconnected VPN never pushes a stale port.
+* **Only a verified port is applied.** The gateway must answer for UDP and for TCP, each answer
+  must be a valid NAT-PMP reply to the request (same opcode and internal port, no refusal, non-zero
+  external port and lifetime), and UDP and TCP must return the same port. Otherwise nothing is written.
+* **The port and the tunnel are reported separately.** If the tunnel cannot be found, the port is still
+  set, but the cycle is not in sync (`in_sync` false, state `iface_missing`). If qBittorrent refuses the
+  interface, the state is `error` and `in_sync` is false.
 * Nothing is written when qBittorrent is already correct.
 * A wrong Web UI password is tried **once**, then it stops until you run `setup` again, so
   qBittorrent cannot ban your IP.
@@ -61,10 +65,48 @@ the interface yourself.
 
    It asks for your Web UI address (default `http://127.0.0.1:8080`), username and password,
    tests the login, saves the settings, runs a first sync, and offers to **start automatically
-   at login** (a launchd agent that also restarts itself if it ever stops).
+   at login** (a launchd agent that also restarts itself if it ever stops). It also asks whether to
+   bind qBittorrent to the VPN interface (yes by default) and whether to enable the internet port
+   check (no by default).
 
 The service runs from its own copy in `~/Library/Application Support/ProtonPortSync`, so you
 can delete the download folder afterwards.
+
+## Command reference
+
+```sh
+python3 protonportsync.py [--config PATH] <command> [options]
+```
+
+`--config PATH` may be given before or after the command. The default is
+`~/Library/Application Support/ProtonPortSync/config.json`.
+
+| Command | What it does |
+|---|---|
+| `setup` | One-time configuration; stores the password in the Keychain; optionally installs the LaunchAgent |
+| `status` | Shows the VPN port, tunnel, qBittorrent state and the checks. Changes no settings |
+| `once` | Runs one sync cycle |
+| `run` | Runs the service loop in the foreground (what launchd runs). `--interval N` sets the poll interval in seconds (default `interval_seconds` from config.json, 20; minimum 5) |
+| `install` | Copies the script to the support folder and (re)installs the LaunchAgent. Use it to update |
+| `uninstall` | Removes the LaunchAgent. `--purge` also deletes settings, the Keychain entry and logs |
+| `support-bundle` | Writes a zip for a bug report (see below) |
+| `version` | Prints the version |
+| `print-plist` | Prints the LaunchAgent plist (for debugging) |
+
+Options of `setup`:
+
+| Option | Meaning |
+|---|---|
+| `--url URL` | Web UI address (no question asked) |
+| `--username NAME` | Web UI user name (no question asked) |
+| `--password-stdin` | Reads the password from stdin. Otherwise `PROTONPORTSYNC_PASSWORD` is used, or a hidden prompt |
+| `--skip-test` | Saves without testing the login first |
+| `--no-interface` | Does not manage the qBittorrent network interface |
+| `--port-check` / `--no-port-check` | Turns the internet port check on or off without asking |
+| `--install` / `--no-install` | Installs or does not install the LaunchAgent without asking |
+
+When `--url` is given, the interface and port-check questions are skipped and keep their current values
+(or the defaults) unless you pass the matching option.
 
 ## Daily use
 
@@ -78,44 +120,60 @@ Steady state is quiet on purpose: a line is written only when something changes,
 heartbeat every 30 minutes. If you installed it, run these from the installed copy:
 `python3 ~/Library/Application\ Support/ProtonPortSync/protonportsync.py status`.
 
+The log is `~/Library/Logs/ProtonPortSync/ProtonPortSync.log`. It rotates at 1 MB and keeps one
+backup, `ProtonPortSync.log.1`. Log, status and settings files are created with mode 600. Output
+of launchd itself goes to `launchd.log` in the same folder.
+
 ## Status, checks and extras (0.2.0 and newer)
 
 **Checks with fix hints.** `python3 protonportsync.py status` ends with a short list of findings in plain language, each with
 what to do about it: VPN not connected, Port Forwarding off, qBittorrent unreachable / wrong password /
-banned, random port on, UPnP on, qBittorrent not bound to the VPN tunnel, port mismatch. It changes nothing.
+banned, random port on, UPnP on, qBittorrent not bound to the VPN tunnel, port mismatch. It changes no settings (it does refresh the gateway's port mapping, as the service does).
 
 **`status.json`.** The service writes `status.json` next to `config.json` (`~/Library/Application Support/ProtonPortSync/`) after every
 change, and at least every 5 minutes. Handy for your own scripts, widgets or monitoring:
 
 ```json
-{ "version": "0.2.0-beta.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
+{ "version": "0.2.1-beta.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
   "forwardedPort": 51820, "qbittorrentPort": 51820, "lastPortChangeUtc": "2026-11-28T09:14:02Z",
   "lastError": null, "portReachable": null, "portCheckedUtc": null, "updatedUtc": "2026-11-28T09:20:10Z" }
 ```
 
-`state` is one of `in_sync`, `vpn_down`, `qbt_unreachable`, `auth_failed`, `qbt_banned`, `error`.
-Turn it off with `"status_file": false` in `config.json`.
+`state` is one of `in_sync`, `vpn_down` (no answer from the gateway), `port_unverified` (the gateway
+answered but UDP and TCP do not give a usable, matching port), `iface_missing` (no tunnel found),
+`qbt_unreachable`, `auth_failed`, `qbt_banned` or `error` (for example qBittorrent refused the port or
+the interface). Turn the file off with `"status_file": false` in `config.json`.
+
+**`status` and a rejected password.** `status` does not retry a rejected password. If `status.json` records
+`auth_failed` and `config.json` has not changed since, it reports that and does not log in again.
 
 **Run your own script when the port changes.** Set `on_port_change` in `config.json` to the full path of
 an executable script or program (or a `.py` file). It runs after qBittorrent has accepted a new port and is
-stopped if it takes longer than 15 seconds. The details arrive as environment variables: `PPS_EVENT`
-(`port_changed`), `PPS_NEW_PORT`, `PPS_OLD_PORT`, `PPS_VERSION`. Make the script executable with `chmod +x`.
+stopped if it takes longer than 15 seconds (with the programs it started). The details arrive as
+environment variables: `PPS_EVENT` (`port_changed`), `PPS_NEW_PORT`, `PPS_OLD_PORT`, `PPS_VERSION`. The
+settings password is never passed on to it. Make the script executable with `chmod +x`.
 
 ```sh
 #!/bin/sh
 echo "$(date) port $PPS_OLD_PORT -> $PPS_NEW_PORT" >> "$HOME/port-changes.txt"
 ```
 
-**Optional: is the port really open?** Off by default; `setup` asks (or set `"port_check": true`). Every
-`port_check_minutes` (default 30) the service asks `portcheck.transmissionbt.com` (change it with
-`port_check_url`, `{port}` is replaced) whether your forwarded port answers from the internet. It only
-logs a warning and updates `status.json`; it never changes anything. "Closed" is reported after two closed
-results in a row, and a service that does not answer is never treated as "closed". That service sees your VPN
-IP address and the port number.
+**Optional: is the port really open?** Off by default; `setup` asks (or set `"port_check": true`). The first
+check comes 2 minutes after a new port, then one every `port_check_minutes` (default 30, never less than 5).
+The service asks `portcheck.transmissionbt.com` (change it with `port_check_url`, `{port}` is replaced)
+whether your forwarded port answers from the internet. It only logs a warning and updates `status.json`; it
+never changes anything. "Closed" is reported after two closed results in a row, and a service that does not
+answer is never treated as "closed". That service sees your VPN IP address and the port number.
 
-**Support bundle.** `python3 protonportsync.py support-bundle` puts a zip on your Desktop (or in your home folder) with the checks, the last
-1000 log lines, `status.json` and your settings. Your user name, public IP addresses and your home folder path
-are removed. Look inside before you share it.
+**Support bundle.** `python3 protonportsync.py support-bundle` puts a zip on your Desktop (or in your home folder) with:
+
+* `report.txt`: the checks, with their hints,
+* `config.json`: settings with the user name replaced by `(set)`,
+* `status.json`,
+* the recent log: `ProtonPortSync.log`, `ProtonPortSync.log.1` and `launchd.log` (last 1000 lines of each).
+
+Masked: your user name, public IP addresses, IPv6 addresses (except `::1`), remote hostnames and
+credentials in URLs, and your home folder path. Look inside before you share it.
 
 ## Updating to a new build
 
@@ -144,8 +202,10 @@ python3 protonportsync.py uninstall --purge    # also delete settings, Keychain 
 
 | Symptom | Cause / fix |
 |---|---|
-| `No answer from the ProtonVPN gateway` | VPN not connected, not on a P2P server, or port forwarding is off in the Proton app. |
-| `Could not find the VPN tunnel interface` | The tool could not match a `utunN` to the VPN. Port sync still works; see *What to report*. |
+| `No answer from the ProtonVPN gateway` (state `vpn_down`) | VPN not connected, not on a P2P server, or port forwarding is off in the Proton app. |
+| Gateway answers but ports differ or are missing (state `port_unverified`) | Nothing is written. Reconnect the VPN to get a fresh port. |
+| `Could not find the VPN tunnel interface` (state `iface_missing`) | The port is still set, but the tool could not match a `utunN` to the VPN, so the interface is not changed. Run `route -n get 10.2.0.1` while connected and report the output. |
+| `qBittorrent did not accept network interface` (state `error`) | qBittorrent kept its old interface. Check *Settings → Connection → Network interface*. |
 | `rejected the username/password` | Wrong Web UI credentials. Run `setup` again. |
 | `banned this IP` | Too many failed logins. Restart qBittorrent (clears the ban); the tool waits 5 minutes. |
 | Port keeps reverting | Turn off *Random port* in qBittorrent's connection settings. |
@@ -163,7 +223,7 @@ Mac to confirm. Please report (redact your public/VPN IP addresses):
 4. Does it start at login and survive a reboot? Any **Keychain prompt** under launchd?
 5. If something failed: the output of `python3 protonportsync.py status`, the last lines of
    `~/Library/Logs/ProtonPortSync/ProtonPortSync.log`, and the output of
-   `route -n get 10.2.0.1` while connected.
+   `route -n get 10.2.0.1` while connected. Did the state show `iface_missing` or `port_unverified`?
 
 New in 0.2: does `support-bundle` produce a zip that looks right and has nothing private in it? Do the
 `status` checks tell you something true (and fix hints that fit your setup)? If you use `on_port_change`,
@@ -179,9 +239,10 @@ cd macos
 python3 -m unittest discover -s tests -v
 ```
 
-Covers NAT-PMP packets, route/ifconfig parsing, and end-to-end runs against a mock
-qBittorrent API and a mock gateway (port change, new tunnel after reconnect, VPN down,
-mismatched ports, wrong password, qBittorrent not running).
+Covers NAT-PMP packets and replies, route/ifconfig parsing, the status file, the port-change hook,
+the internet port check, the health checks, masking and the support bundle, and end-to-end runs against a
+mock qBittorrent API and a mock gateway (port change, new tunnel after reconnect, VPN down, mismatched ports,
+wrong password, qBittorrent not running).
 
 ## Differences from the Windows version
 
@@ -192,6 +253,7 @@ mismatched ports, wrong password, qBittorrent not running).
 | Network interface | Set once by hand ("ProtonVPN" adapter keeps its name) | Detected and set automatically |
 | Password storage | Windows DPAPI | macOS Keychain |
 | Background service | Scheduled task + 10-min watchdog | launchd agent (restarts itself) |
+| Automatic updates | Yes (1.2.0+) | No |
 
 Independent, unofficial project; not affiliated with Proton AG or the qBittorrent project.
 MIT licensed - see [LICENSE](../LICENSE).

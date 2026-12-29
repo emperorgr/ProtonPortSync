@@ -58,6 +58,22 @@ function New-FakeRelease {
     $zip = Join-Path $fixtures "$Tag.zip"
     if (Test-Path $zip) { Remove-Item $zip -Force }
     [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $fixtures "src-$Tag"), $zip)
+    if ($Mutate -eq 'reserved') {
+        # Device names are added as zip entries only: nothing is ever written to disk here.
+        $z = [IO.Compression.ZipFile]::Open($zip, 'Update')
+        foreach ($name in @('ProtonPortSync-x/NUL.cmd', 'ProtonPortSync-x/COM1.cmd')) {
+            $e = $z.CreateEntry($name)
+            $w = New-Object IO.StreamWriter($e.Open()); $w.Write('@echo off'); $w.Dispose()
+        }
+        $z.Dispose()
+    }
+    if ($Mutate -eq 'big') {
+        # 6 MB of zeros: compresses to almost nothing, but the uncompressed total is over the 5 MB cap.
+        $z = [IO.Compression.ZipFile]::Open($zip, 'Update')
+        $e = $z.CreateEntry('ProtonPortSync-x/Test-Big.ps1')
+        $s = $e.Open(); $buf = New-Object 'byte[]' (6MB); $s.Write($buf, 0, $buf.Length); $s.Dispose()
+        $z.Dispose()
+    }
     if ($Mutate -eq 'slip') {
         $z = [IO.Compression.ZipFile]::Open($zip, 'Update')
         foreach ($name in @('ProtonPortSync-evil/../../evil.ps1', 'ProtonPortSync-evil/..\..\evil.cmd', '../evil.ps1', 'ProtonPortSync-evil/sub/nested.ps1')) {
@@ -107,6 +123,12 @@ try {
         Assert-That ($null -eq (ConvertTo-UpdateVersion 'v1.2.3-beta.1')) 'beta suffix is rejected'
         Assert-That ($null -eq (ConvertTo-UpdateVersion 'macos-v0.1.0-beta.1')) 'macOS tag is rejected'
         Assert-That ($null -eq (ConvertTo-UpdateVersion 'v1.2')) 'two-part version is rejected'
+        Assert-That ($null -eq (ConvertTo-UpdateVersion '1.2.3')) 'a version without the v prefix is rejected'
+        Assert-That ($null -eq (ConvertTo-UpdateVersion 'v1.2.3.4')) 'a four-part version is rejected'
+        $skipped = [pscustomobject]@{ SkipVersions = @('1.2.3') }
+        Assert-That (Test-UpdateVersionSkipped -State $skipped -Tag 'v1.2.3') 'skip entry without v matches the v tag'
+        Assert-That (-not (Test-UpdateVersionSkipped -State $skipped -Tag 'v1.2.4')) 'a different version is not skipped'
+        Assert-That (Test-UpdateVersionSkipped -State ([pscustomobject]@{ SkipVersions = @('v1.2.5') }) -Tag '1.2.5') 'skip entry with v matches a tag without v'
 
         $script:FeedTags = @('macos-v0.1.0-beta.1', 'v1.1.1', 'v9.9.0', 'v9.10.0', 'v10.0.0-beta.1', 'v1.1.0')
         $latest = Get-LatestRelease
@@ -140,10 +162,27 @@ try {
         Assert-That (Test-Path (Join-Path $state.PendingBackup 'ProtonPortSync.ps1')) 'backup of the old files exists'
         $backupMain = [IO.File]::ReadAllText((Join-Path $state.PendingBackup 'ProtonPortSync.ps1'))
         Assert-That ($backupMain -notmatch "Version = '9\.10\.0'") 'backup holds the OLD version'
+        $bakFile = Join-Path $state.PendingBackup 'ProtonPortSync.ps1'
+        [IO.File]::WriteAllText($bakFile, '# SENTINEL')
+        $kept = Backup-CurrentInstall
+        Assert-That (($kept -eq $state.PendingBackup) -and ([IO.File]::ReadAllText($bakFile) -eq '# SENTINEL')) 'an existing complete backup is not overwritten'
+        [IO.File]::WriteAllText($bakFile, $backupMain)
         Assert-That ($state.LastCheckUtc -ne '') 'last check time recorded'
+        $stateFile = Join-Path $script:UpdateStateDir 'update-state.json'
+        $stateBytes = [IO.File]::ReadAllBytes($stateFile)
+        Assert-That ($stateBytes[0] -eq 0x7B) 'state file is written without a byte-order mark'
+        Assert-That (-not (Test-Path -LiteralPath "$stateFile.tmp")) 'state is written atomically (no temp file left)'
+        $script:FeedTags = @('v9.10.0', 'v9.50.0')
+        $gate = Invoke-AutoUpdate -Config $null
+        Assert-That ($gate.Result -eq 'pending') 'a newer release waits while an update is on probation'
+        $script:FeedTags = @('v9.10.0')
 
         Write-Host 'Probation, confirmation and rollback'
         $script:Version = '9.10.0'
+        $script:StartAttemptRegistered = $false
+        Register-UpdateStartAttempt
+        Register-UpdateStartAttempt
+        Assert-That ([int](Get-UpdateState).PendingAttempts -eq 1) 'a process counts its start once, however often it registers'
         Assert-That ((Resolve-PendingUpdate) -eq 'pending') 'first start of new version -> on probation'
         Confirm-UpdateHealthy
         Assert-That ((Get-UpdateState).PendingTo -eq '') 'healthy start clears the marker'
@@ -155,6 +194,7 @@ try {
         $script:FeedTags = @('v9.11.0')
         Assert-That ((Invoke-AutoUpdate -Config $null).Result -eq 'updated') 'second update installed'
         $script:Version = '9.11.0'
+        $script:StartAttemptRegistered = $false
         $firstHash = Get-DirHash $script:InstallDir
         1..3 | ForEach-Object { $x = Resolve-PendingUpdate; Assert-That ($x -eq 'pending') "start $_ of 3 tolerated" }
         $x = Resolve-PendingUpdate
@@ -164,6 +204,13 @@ try {
         Assert-That ((Get-UpdateState).SkipVersions -contains 'v9.11.0') 'bad version added to the skip list'
         $script:Version = '1.0.0'
         Assert-That ((Invoke-AutoUpdate -Config $null).Result -eq 'skipped') 'skipped version is not retried'
+
+        Write-Host 'Rollback without a backup'
+        $script:StartAttemptRegistered = $false
+        $script:Version = '9.20.0'
+        Save-UpdateState ([pscustomobject]@{ LastCheckUtc = ''; SkipVersions = @(); PendingFrom = '1.0.0'; PendingTo = '9.20.0'; PendingAttempts = 3; PendingBackup = (Join-Path $tmp 'no-such-backup') })
+        Assert-That ((Resolve-PendingUpdate) -eq 'none') 'failed start with no backup: nothing restored, so none (not rollback)'
+        Assert-That ((Get-UpdateState).SkipVersions -contains 'v9.20.0') 'the failed version is still skipped'
 
         Write-Host 'Bad archives are rejected before anything changes'
         New-Item -ItemType Directory -Path $script:UpdateStateDir -Force | Out-Null
@@ -193,6 +240,24 @@ try {
             $(if ($stray.Count) { ' - found: ' + (($stray | ForEach-Object { $_.FullName }) -join '; ') } else { '' }))
         Assert-That (-not (Test-Path (Join-Path ([IO.Path]::GetTempPath()) 'evil.ps1'))) 'nothing written to the temp folder'
 
+        Write-Host 'Reserved device names and the size cap'
+        Assert-That ((Test-WindowsReservedName 'NUL.cmd') -and (Test-WindowsReservedName 'COM1.cmd') -and (Test-WindowsReservedName 'lpt9')) 'NUL, COM1 and LPT9 are reserved (any case, any extension)'
+        Assert-That ((-not (Test-WindowsReservedName 'CONSOLE.cmd')) -and (-not (Test-WindowsReservedName 'COM10.cmd')) -and (-not (Test-WindowsReservedName 'ProtonPortSync.ps1'))) 'similar names are not reserved'
+        Remove-Item -LiteralPath (Join-Path $script:UpdateStateDir 'update-state.json') -Force -ErrorAction SilentlyContinue
+        New-FakeRelease -Tag 'v9.16.0' -VersionInside '9.16.0' -Mutate 'reserved'
+        $reservedStage = Join-Path $tmp 'stage-reserved'
+        New-Item -ItemType Directory -Path $reservedStage | Out-Null
+        Expand-UpdateArchive -Zip (Join-Path $fixtures 'v9.16.0.zip') -StageDir $reservedStage
+        $staged = @(Get-ChildItem -LiteralPath $reservedStage -File | ForEach-Object { $_.Name })
+        Assert-That (($staged -contains 'ProtonPortSync.ps1') -and ($staged -notcontains 'NUL.cmd') -and ($staged -notcontains 'COM1.cmd')) 'reserved device names are skipped silently and valid files are still extracted'
+        New-FakeRelease -Tag 'v9.17.0' -VersionInside '9.17.0' -Mutate 'big'
+        $script:Version = '1.0.0'
+        $script:FeedTags = @('v9.17.0')
+        $before = Get-DirHash $script:InstallDir
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That ($r.Result -eq 'error' -and $r.Message -match 'too large') "an archive over 5 MB of files is refused ($($r.Message))"
+        Assert-That ((Get-DirHash $script:InstallDir) -eq $before) 'install folder untouched after the size refusal'
+
         Write-Host 'Git checkout is never modified'
         $script:Version = '1.0.0'
         New-FakeRelease -Tag 'v9.15.0' -VersionInside '9.15.0'
@@ -204,6 +269,17 @@ try {
         Assert-That ((Get-DirHash $script:InstallDir) -eq $before) 'git checkout untouched'
         Remove-Item (Join-Path $script:InstallDir '.git') -Recurse -Force
 
+        Write-Host 'Unreadable state file'
+        $statePath = Join-Path $script:UpdateStateDir 'update-state.json'
+        Set-Content -LiteralPath $statePath -Value '{ this is not json' -Encoding ASCII
+        $script:Version = '1.0.0'
+        $script:FeedTags = @('v9.18.0')
+        New-FakeRelease -Tag 'v9.18.0' -VersionInside '9.18.0'
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That ($r.Result -eq 'error' -and $r.Message -match 'cannot be read') 'an unreadable state file blocks the install (no rollback protection)'
+        Assert-That ((Get-Content -LiteralPath $statePath -Raw).Trim() -eq '{ this is not json') 'the unreadable state file is left exactly as it was'
+        Remove-Item -LiteralPath $statePath -Force
+
         Write-Host 'Scheduling'
         $cfg = [pscustomobject]@{ UpdateCheckHours = 6 }
         $next = Get-NextUpdateCheck -Config $cfg
@@ -213,6 +289,25 @@ try {
         Assert-That ((Get-UpdateCheckHours -Config ([pscustomobject]@{ UpdateCheckHours = 0.2 })) -eq 1) 'interval clamped to >= 1 hour'
         Assert-That ((Get-UpdateCheckHours -Config ([pscustomobject]@{ UpdateCheckHours = 1000 })) -eq 168) 'interval clamped to <= 168 hours'
         Assert-That ((Get-UpdateCheckHours -Config ([pscustomobject]@{ UpdateCheckHours = 0 })) -eq 6) 'unset interval -> 6 hours'
+
+        Write-Host 'Clock problems'
+        $future = [pscustomobject]@{ LastCheckUtc = [datetime]::UtcNow.AddDays(30).ToString('o') }
+        Set-Content -LiteralPath (Join-Path $script:UpdateStateDir 'update-state.json') -Value ($future | ConvertTo-Json) -Encoding ASCII
+        Assert-That ((Get-NextUpdateCheck -Config $cfg) -le (Get-Date).AddMinutes(3)) 'a last check far in the future does not postpone checks'
+        Remove-Item -LiteralPath (Join-Path $script:UpdateStateDir 'update-state.json') -Force
+
+        Write-Host 'Restart after a manual update'
+        function Get-CimInstance { param($ClassName, $Filter) @(
+            [pscustomobject]@{ ProcessId = 4101; CommandLine = 'powershell.exe -NoProfile -File C:\PPS\ProtonPortSync.ps1' },
+            [pscustomobject]@{ ProcessId = 4102; CommandLine = 'powershell.exe -File C:\PPS\ProtonPortSync.ps1 -SupportBundle' },
+            [pscustomobject]@{ ProcessId = 4103; CommandLine = 'powershell.exe -File C:\PPS\ProtonPortSync.ps1 -Update' },
+            [pscustomobject]@{ ProcessId = 4104; CommandLine = 'powershell.exe -File C:\PPS\Uninstall-ProtonPortSync.ps1' }) }
+        function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) $script:StoppedIds += $Id }
+        function Start-ServiceRelaunch { return $true }
+        $script:StoppedIds = @()
+        $restarted = Restart-RunningService
+        Assert-That (($restarted -eq 1) -and (@($script:StoppedIds).Count -eq 1) -and ($script:StoppedIds[0] -eq 4101)) 'manual update stops only the background service (not -SupportBundle, -Update or the uninstaller)'
+        Remove-Item Function:\Get-CimInstance, Function:\Stop-Process, Function:\Start-ServiceRelaunch -ErrorAction SilentlyContinue
     }
     else {
         Write-Host 'LIVE: real GitHub'

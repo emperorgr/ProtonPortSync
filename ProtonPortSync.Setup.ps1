@@ -27,7 +27,8 @@ param(
     [switch]$AutoUpdate,      # turn automatic updates on without asking
     [switch]$NoAutoUpdate,    # turn automatic updates off without asking
     [switch]$PortCheck,       # turn the internet port check on without asking
-    [switch]$NoPortCheck      # turn the internet port check off without asking
+    [switch]$NoPortCheck,     # turn the internet port check off without asking
+    [switch]$NonInteractive   # never prompt: needs -Password (or $env:PROTONPORTSYNC_PASSWORD); defaults apply
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,7 +39,7 @@ function Write-Step { param($t) Write-Host "`n== $t" -ForegroundColor Cyan }
 # --- collect settings -------------------------------------------------------
 Write-Step 'qBittorrent WebUI'
 
-if (-not $PSBoundParameters.ContainsKey('WebUiUrl')) {
+if (-not $PSBoundParameters.ContainsKey('WebUiUrl') -and -not $NonInteractive) {
     $answer = Read-Host "WebUI URL [$WebUiUrl]"
     if ($answer) { $WebUiUrl = $answer }
 }
@@ -47,18 +48,21 @@ if ($WebUiUrl -match '^http://' -and $WebUiUrl -notmatch '^http://(127\.0\.0\.1|
     Write-Host 'Warning: this WebUI URL is plain HTTP on a non-local address; the password will be sent unencrypted.' -ForegroundColor Yellow
 }
 
-if (-not $PSBoundParameters.ContainsKey('Username')) {
+if (-not $PSBoundParameters.ContainsKey('Username') -and -not $NonInteractive) {
     $answer = Read-Host "Username [$Username]"
     if ($answer) { $Username = $answer }
 }
 
 if (-not $PSBoundParameters.ContainsKey('Password') -and $env:PROTONPORTSYNC_PASSWORD) {
-    $Password = $env:PROTONPORTSYNC_PASSWORD   # keeps the password out of the command line / history
+    $Password = $env:PROTONPORTSYNC_PASSWORD   # keeps the password off the process command line (the line that sets the variable is still typed and may be in PSReadLine history)
 }
 elseif ($PSBoundParameters.ContainsKey('Password')) {
-    Write-Host 'Note: -Password on the command line can end up in shell history. Prefer the prompt or $env:PROTONPORTSYNC_PASSWORD.' -ForegroundColor Yellow
+    Write-Host 'Note: -Password on the command line is visible to other processes and can end up in shell history. Prefer the prompt, or set $env:PROTONPORTSYNC_PASSWORD (that keeps it off the process command line, but the line that sets it can still be in shell history).' -ForegroundColor Yellow
 }
 
+if (-not $Password -and $NonInteractive) {
+    throw 'No password: pass -Password or set $env:PROTONPORTSYNC_PASSWORD (-NonInteractive does not prompt).'
+}
 if (-not $Password) {
     $secure = Read-Host 'Password' -AsSecureString
     $bstr   = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
@@ -76,6 +80,7 @@ if (-not $LogDirectory) {
         Write-Host "ProtonVPN logs found: $auto" -ForegroundColor Green
         $LogDirectory = $auto
     } else {
+        if ($NonInteractive) { throw 'ProtonVPN Logs folder not found. Pass it with -LogDirectory (-NonInteractive does not prompt).' }
         Write-Host 'ProtonVPN log directory NOT found automatically.' -ForegroundColor Yellow
         $LogDirectory = Read-Host 'Enter the ProtonVPN Logs folder (or leave blank to auto-detect later)'
     }
@@ -111,7 +116,7 @@ if (-not $SkipTest) {
             $msg = 'This IP is banned by qBittorrent after repeated failed logins. Restart qBittorrent or wait for the ban to expire.'
         }
         Write-Host "Connection test FAILED: $msg" -ForegroundColor Red
-        $go = Read-Host 'Save the configuration anyway? (y/N)'
+        $go = if ($NonInteractive) { 'n' } else { Read-Host 'Save the configuration anyway? (y/N)' }
         if ($go -notmatch '^(y|yes)$') { throw 'Aborted by user.' }
     }
 }
@@ -128,6 +133,9 @@ if ($NoAutoUpdate) {
     $autoUpdate = $false
 }
 elseif ($AutoUpdate) {
+    $autoUpdate = $true
+}
+elseif ($NonInteractive) {
     $autoUpdate = $true
 }
 else {
@@ -156,6 +164,9 @@ if ($NoPortCheck) {
 }
 elseif ($PortCheck) {
     $portCheck = $true
+}
+elseif ($NonInteractive) {
+    $portCheck = $false
 }
 else {
     Write-Step 'Port check (optional)'
@@ -207,8 +218,9 @@ Write-Host "Saved to $ConfigPath" -ForegroundColor Green
 # --- first sync ------------------------------------------------------------
 Write-Step 'First sync'
 $enginePath = Join-Path $PSScriptRoot 'ProtonPortSync.ps1'
+$psExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 # Run in a child process so the engine's exit code cannot terminate this setup.
-& powershell.exe -NoProfile -ExecutionPolicy Bypass -File $enginePath -ConfigPath $ConfigPath -Once
+& $psExe -NoProfile -ExecutionPolicy Bypass -File $enginePath -ConfigPath $ConfigPath -Once
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'First sync did not complete. Fix the above, then run: .\ProtonPortSync.ps1 -Status' -ForegroundColor Yellow
 }
@@ -220,11 +232,12 @@ if ($RegisterStartup) {
     $target   = Join-Path $PSScriptRoot 'ProtonPortSync.ps1'
     $vbs = @"
 Set sh = CreateObject("WScript.Shell")
-sh.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$target""", 0, False
+sh.Run """$psExe"" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$target""", 0, False
 "@
-    Set-Content -LiteralPath $launcher -Value $vbs -Encoding ASCII
+    # UTF-16 with a byte-order mark: wscript reads folder names with non-ASCII characters correctly.
+    Set-Content -LiteralPath $launcher -Value $vbs -Encoding Unicode
 
-    $action   = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "`"$launcher`""
+    $action   = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\wscript.exe') -Argument "`"$launcher`""
     $trigger  = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     # Watchdog: every 10 minutes, re-launch. The script's global mutex makes a
     # duplicate instance exit immediately, so this only revives a dead service.

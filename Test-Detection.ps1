@@ -1,5 +1,8 @@
 #Requires -Version 5.1
-# Offline validation of the detection layer (no qBittorrent credentials needed).
+# LIVE validation of the detection layer. It is NOT offline: it needs ProtonVPN connected with a
+# forwarded port, sends NAT-PMP requests to the VPN gateway (10.2.0.1:5351), and section 5 runs
+# -Status, which contacts qBittorrent at the WebUiUrl. The password is deliberately left empty, so
+# section 5 only checks that the status report is printed, whatever qBittorrent answers.
 $ErrorActionPreference = 'Stop'
 $engine = Join-Path $PSScriptRoot 'ProtonPortSync.ps1'
 . $engine -ConfigPath (Join-Path $env:TEMP 'pps-test-config.json') -Once
@@ -40,4 +43,10 @@ Write-Host "`n--- 5. Status command against live qBittorrent ---" -ForegroundCol
 $tmpCfg = Join-Path $env:TEMP 'pps-status-config.json'
 $cfg | Add-Member -NotePropertyName PasswordProtected -NotePropertyValue '' -Force
 $cfg | ConvertTo-Json | Set-Content -LiteralPath $tmpCfg -Encoding UTF8
-& $engine -ConfigPath $tmpCfg -Status
+$statusText = (& $engine -ConfigPath $tmpCfg -Status *>&1 | Out-String)
+Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+if (($statusText -match 'Fatal:') -or ($statusText -notmatch 'VPN reachable')) {
+    Write-Host 'FAIL: -Status did not print its report' -ForegroundColor Red
+    exit 1
+}
+Write-Host 'PASS: -Status printed its report' -ForegroundColor Green
