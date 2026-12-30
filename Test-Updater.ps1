@@ -440,9 +440,10 @@ try {
             Assert-That (($vb[0] -eq 0xFF) -and ($vb[1] -eq 0xFE)) 'an ASCII launcher from an older Setup is rewritten as UTF-16 with a byte-order mark (FF FE)'
             $vbText = [IO.File]::ReadAllText($vbsPath, [Text.Encoding]::Unicode)
             Assert-That (($vbText -match 'WScript\.Shell') -and ($vbText -match 'ProtonPortSync\.ps1')) 'the regenerated launcher runs ProtonPortSync.ps1 hidden'
-            $h1 = (Get-FileHash -LiteralPath $vbsPath).Hash
+            # No Get-FileHash here: SystemRoot is faked, and 5.1 cannot load its crypto provider then.
+            $h1 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($vbsPath))
             Update-LauncherIfOld
-            Assert-That ((Get-FileHash -LiteralPath $vbsPath).Hash -eq $h1) 'a launcher already in UTF-16 is left alone'
+            Assert-That ([Convert]::ToBase64String([IO.File]::ReadAllBytes($vbsPath)) -eq $h1) 'a launcher already in UTF-16 is left alone'
 
             $script:Launched = @()
             function Start-Process { [CmdletBinding()] param([string]$FilePath, $ArgumentList, [string]$WorkingDirectory, [string]$WindowStyle)
