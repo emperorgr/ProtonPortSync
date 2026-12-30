@@ -116,7 +116,11 @@ if (-not $SkipTest) {
             $msg = 'This IP is banned by qBittorrent after repeated failed logins. Restart qBittorrent or wait for the ban to expire.'
         }
         Write-Host "Connection test FAILED: $msg" -ForegroundColor Red
-        $go = if ($NonInteractive) { 'n' } else { Read-Host 'Save the configuration anyway? (y/N)' }
+        if ($NonInteractive) {
+            Write-Host 'Connection test failed; not saving (non-interactive).' -ForegroundColor Red
+            exit 1
+        }
+        $go = Read-Host 'Save the configuration anyway? (y/N)'
         if ($go -notmatch '^(y|yes)$') { throw 'Aborted by user.' }
     }
 }

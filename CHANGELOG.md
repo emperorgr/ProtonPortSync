@@ -6,7 +6,85 @@ The Windows and macOS fixes in the entries below could not be run on those platf
 They are verified by the CI runs and by testers. The macOS and Linux versions have been tested against
 mock qBittorrent and mock gateway servers only; a real ProtonVPN connection has not been tested yet.
 
-## 1.3.1 - unreleased
+Known limitations of the current versions:
+- macOS setup passes the password to `security` as a command-line argument while it saves it to the Keychain.
+  Other processes can see it in the process list for as long as that command runs.
+- macOS and Linux apply the forwarded port even when the route to the gateway is not a tunnel. The cycle is
+  then reported as `iface_missing` with `in_sync` false.
+- Windows: after an automatic update, an older ASCII `ProtonPortSync.vbs` launcher is regenerated as UTF-16
+  by the updated version. No action is needed.
+
+## 1.3.2 - 2026-12-30
+
+### Fixed
+- Update probation: a new version is confirmed after 3 minutes with 3 in-sync cycles, or after 30 minutes with
+  30 cycles that had no error. The second rule covers a service that waits for qBittorrent or a forwarded port.
+- The start counter of an unconfirmed version is reset to 1 after 10 minutes without an unhandled error, so
+  restarts while qBittorrent is closed cannot reach the rollback limit by themselves.
+- A version that is still unconfirmed after 24 hours no longer blocks later update checks.
+- A rollback whose restore fails keeps its marker and is retried on the next start.
+- Backups are written under a temporary name and marked `.complete` last. An incomplete backup is never
+  restored, and an update is not installed without a complete one.
+- An empty `update-state.json` counts as defaults. An unreadable one is logged once, and checks back off to
+  one hour.
+- A release chosen from the release feed is confirmed through the REST API; a draft or pre-release is dropped.
+- `-Once` honours the rejected-password guard, as the background loop does.
+- `IntervalSeconds` 0 means "not set" (the config value, then 20 seconds applies). The final value is never
+  below 5 seconds.
+- A verification warning is logged only when the port, TCP or UDP result changes, so alternating results no
+  longer flood the log.
+- `portCheckedUtc` in `status.json` is set only for a real answer from the port check service.
+- `status.json` is written through a temporary file, with a copy as fallback, and the temporary file is removed.
+- `-Update` stops only copies that run from the install folder. The folder path must be followed by a separator,
+  so a similarly named folder is not matched.
+- The service relaunch and the launcher use the full paths of `wscript.exe` and `powershell.exe` in System32.
+- `Setup -NonInteractive` stops with its own message when the login test fails, and does not ask a question.
+- The support bundle masks profile paths in their JSON-escaped form too, and has fewer false positives: IPv4
+  masking applies only to four octets of 0-255, and IPv6 masking skips text that is not address-like.
+- `Uninstall-ProtonPortSync.ps1` matches only its own folder (with a trailing separator) and no longer stops a
+  running Setup.
+
+## macOS 0.2.2-beta.1 - 2026-12-30 (separate from the Windows version)
+
+### Fixed
+- `setup` releases its lock before it starts the LaunchAgent, so the service is no longer left stopped.
+- `run` exits with code 75 (EX_TEMPFAIL) when another instance holds the lock. launchd starts it again after
+  its throttle interval, until the lock is free.
+- The port change is recorded (the hook runs and `last_applied_port` is saved) as soon as qBittorrent accepts
+  the port, even if the interface is then rejected or the read-back fails.
+- A failed Keychain lookup is not repeated for 60 seconds, and a successful lookup is not repeated while the
+  settings are unchanged.
+- `once` honours the rejected-password guard. `setup` always tries the password it has just saved.
+- `uninstall --purge` deletes only the known files (`config.json`, `status.json`, `protonportsync.py`, the lock,
+  the log files and `launchd.log`). It refuses `/` and the home folder, and removes a folder only when it is empty.
+  This now matches the Linux version.
+- The support bundle zip is created with mode 600.
+- Masking removes URL query strings and paths, treats `]` as the end of a URL, and does not mask a bare `::`.
+- `--config` given before and after the command with different values prints a warning and uses the value after
+  the command.
+- `setup` shows the real port check interval.
+
+## Linux 0.2.2-beta.1 - 2026-12-30 (separate from the Windows version)
+
+### Fixed
+- `setup` releases its lock before it starts the systemd service.
+- `run` exits with code 75 when another instance holds the lock. The unit has `Restart=on-failure` with
+  `RestartSec=30`, so systemd retries it every 30 seconds.
+- A lock file that cannot be created is reported with its path. `run` exits with status 1; one-shot commands
+  carry on without the lock.
+- A failed keyring or password-file lookup is not repeated for 60 seconds.
+- The rejected-password guard uses a hash of the password, stored as `rejectedPasswordHash` in `status.json`.
+  A changed keyring entry, password file or environment variable is tried again. `once` honours the guard, and
+  `setup` always tries the password it has just saved.
+- `uninstall --purge` also removes leftover `*.tmp` files, the lock file, and a `--config` file that is inside the
+  app folders. Names are matched literally.
+- The support bundle zip is created with mode 600.
+- Masking removes the path and query of a remote WebUI URL, bounds IPv6 matching, and does not mask a bare `::`.
+- `Environment=` values in the systemd unit are quoted, and `%` is doubled.
+- `--config` given before and after the command with different values prints a warning and uses the value after
+  the command.
+
+## 1.3.1 - 2026-12-30
 
 ### Fixed
 - The log no longer repeats identical lines (for example while the VPN is down).
@@ -44,7 +122,7 @@ mock qBittorrent and mock gateway servers only; a real ProtonVPN connection has 
 - Extracted files are size-capped, and Windows device names (CON, NUL, COM1 ...) are not extracted.
 - The next automatic check stays within 1 to 168 hours.
 
-## macOS 0.2.1-beta.1 - unreleased (separate from the Windows version)
+## macOS 0.2.1-beta.1 - 2026-12-30 (separate from the Windows version)
 
 ### Fixed
 - A port is applied only when UDP and TCP each return a valid NAT-PMP reply that matches the request, and
@@ -58,7 +136,7 @@ mock qBittorrent and mock gateway servers only; a real ProtonVPN connection has 
 - Proxy environment variables are ignored for Web UI calls.
 - `PROTONPORTSYNC_PASSWORD` is not passed to `on_port_change` scripts.
 
-## Linux 0.2.1-beta.1 - unreleased (separate from the Windows version)
+## Linux 0.2.1-beta.1 - 2026-12-30 (separate from the Windows version)
 
 ### Fixed
 - The same NAT-PMP validation as macOS: a port is applied only when UDP and TCP agree and both replies are valid.

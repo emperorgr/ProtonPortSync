@@ -23,6 +23,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -99,6 +100,12 @@ def patched(testcase, obj, name, value):
     patcher.start()
     testcase.addCleanup(patcher.stop)
     return value
+
+
+def touch(path, text='x'):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(text)
 
 
 def patched_env(testcase, remove=(), **values):
@@ -368,8 +375,12 @@ class UnitTests(unittest.TestCase):
                               {'PROTONPORTSYNC_HOME': '/x/%h$y'})
         self.assertIn('ExecStart="/usr/bin/python3" "/srv/100%%$$HOME/pps.py" --config "/cfg/a$$b/config.json" run',
                       unit)
-        self.assertIn('Environment="PROTONPORTSYNC_HOME=/x/%%h$$y"', unit)
+        self.assertIn('Environment="PROTONPORTSYNC_HOME=/x/%%h$y"', unit)      # Environment= does not expand $
         self.assertNotIn('100%$HOME', unit)
+
+    def test_environment_quoting_doubles_only_percent(self):
+        self.assertEqual(pps._quote_env('/x/%h$y'), '"/x/%%h$y"')
+        self.assertEqual(pps._quote_unit('/x/%h$y'), '"/x/%%h$$y"')             # ExecStart= doubles both
 
     def test_unit_quotes_backslash_and_quote(self):
         self.assertEqual(pps._quote_unit('a"b\\c'), '"a\\"b\\\\c"')
@@ -622,6 +633,410 @@ class LinuxMaskingTests(unittest.TestCase):
     def test_remote_url_without_port_has_no_dangling_colon(self):
         text = pps.masked_config(dict(pps.DEFAULTS, webui_url='http://qb.lan'))
         self.assertIn('"http://(remote-host)"', text)
+
+    def test_remote_webui_url_loses_path_query_and_fragment(self):
+        text = pps.mask_text('open http://qb.example.net:9090/api/v2?token=abc#frag now', 'http://qb.example.net:9090')
+        self.assertEqual(text, 'open http://(remote-host):9090 now')
+
+    def test_bracket_after_a_remote_url_is_kept(self):
+        text = pps.mask_text('[http://qb.example.net:9090/x]', 'http://qb.example.net:9090')
+        self.assertEqual(text, '[http://(remote-host):9090]')
+
+    def test_other_remote_urls_lose_their_path_too(self):
+        text = pps.mask_text('see http://other.example.org/secret/path?tok=1 now')
+        self.assertNotIn('secret', text)
+        self.assertNotIn('tok=1', text)
+
+
+class RejectedHashTests(unittest.TestCase):
+    """rejectedPasswordHash: written only while status.json says auth_failed, never copied into a support bundle,
+    and a different password after a rejection gets one login attempt."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        capture_logs(self)
+        self.addCleanup(pps.release_lock)
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(self.config, dict(pps.DEFAULTS, username='admin', nat_pmp_gateway='127.0.0.1',
+                                          nat_pmp_port=self.gw.port, manage_interface=False,
+                                          webui_url='http://127.0.0.1:%d' % self.qbt.port))
+        self.status = pps.status_path(self.config)
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+
+    def snap(self):
+        return {'version': pps.__version__, 'webui_url': 'http://127.0.0.1:8080', 'vpn_ip': None, 'udp': None,
+                'tcp': None, 'port': None, 'vpn_iface': None, 'manage_interface': False, 'qbt_ok': False,
+                'qbt_error': 'rejected', 'qbt_error_kind': 'auth', 'qbt_port': None, 'qbt_iface': '',
+                'random_port': False, 'upnp': False, 'in_sync': False, 'port_reachable': None}
+
+    def record(self, password, config_newer=False):
+        now = time.time()
+        with open(self.status, 'w', encoding='utf-8') as fh:
+            json.dump({'state': 'auth_failed', 'lastError': 'rejected',
+                       'rejectedPasswordHash': pps._hash_password(password)}, fh)
+        os.utime(self.status, (now - 50, now - 50))
+        os.utime(self.config, (now - 10 if config_newer else now - 100,) * 2)
+
+    def test_hash_is_written_only_while_the_state_is_auth_failed(self):
+        state = pps.State()
+        state.cycle = pps.new_cycle()
+        state.cycle.update(state='in_sync', in_sync=True)
+        state.auth_failed_hash = 'abc123'
+        pps.write_status(pps.DEFAULTS, state, self.status, force=True)
+        with open(self.status, encoding='utf-8') as fh:
+            self.assertNotIn('rejectedPasswordHash', json.load(fh))
+        state.cycle.update(state='auth_failed', in_sync=False, error='rejected')
+        pps.write_status(pps.DEFAULTS, state, self.status, force=True)
+        with open(self.status, encoding='utf-8') as fh:
+            self.assertEqual(json.load(fh)['rejectedPasswordHash'], 'abc123')
+
+    def test_drop_rejected_hash_replaces_only_the_value(self):
+        text = '{\n  "rejectedPasswordHash":"0123abcd",\n  "state": "auth_failed"\n}'
+        cleaned = pps._drop_rejected_hash(text)
+        self.assertIn('"rejectedPasswordHash":"(removed)"', cleaned)
+        self.assertNotIn('0123abcd', cleaned)
+        self.assertIn('"state": "auth_failed"', cleaned)
+
+    def test_support_bundle_copy_of_status_json_has_the_hash_removed(self):
+        with open(self.status, 'w', encoding='utf-8') as fh:
+            json.dump({'state': 'auth_failed', 'rejectedPasswordHash': '0123456789abcdef', 'lastError': 'x'}, fh, indent=2)
+        out_dir = os.path.join(self.tmp.name, 'out')
+        os.makedirs(out_dir)
+        path = pps.make_support_bundle(pps.load_config(self.config), self.snap(), self.config, out_dir)
+        with zipfile.ZipFile(path) as zf:
+            status_text = zf.read('status.json').decode('utf-8')
+            everything = ''.join(zf.read(name).decode('utf-8') for name in zf.namelist())
+        self.assertIn('"rejectedPasswordHash": "(removed)"', status_text)
+        self.assertIn('"state": "auth_failed"', status_text)
+        self.assertNotIn('0123456789abcdef', everything)
+
+    def test_support_bundle_is_mode_0600_even_when_a_zip_of_that_name_already_exists(self):
+        out_dir = os.path.join(self.tmp.name, 'out')
+        os.makedirs(out_dir)
+        patched(self, pps.time, 'strftime', lambda fmt, *rest: '20000101-000000')    # fixed bundle name
+        zip_path = os.path.join(out_dir, 'ProtonPortSync-support-20000101-000000.zip')
+        touch(zip_path, 'old')
+        os.chmod(zip_path, 0o644)
+        path = pps.make_support_bundle(pps.load_config(self.config), self.snap(), self.config, out_dir)
+        self.assertEqual(path, zip_path)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_a_different_password_after_a_rejection_gets_one_login_attempt(self):
+        self.record('wrong')
+        patched(self, pps, 'get_password', lambda cfg: 'secret')
+        args = pps.build_parser().parse_args(['once', '--config', self.config])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(self.qbt.logins, 1)
+
+    def test_the_same_rejected_password_is_not_tried_again(self):
+        self.record('wrong')
+        patched(self, pps, 'get_password', lambda cfg: 'wrong')
+        args = pps.build_parser().parse_args(['once', '--config', self.config])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 1)
+        self.assertEqual(self.qbt.login_attempts, 0)
+
+    def test_setup_first_sync_logs_in_even_when_the_same_rejection_is_recorded(self):
+        patched_env(self, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, sys, 'stdin', io.StringIO(''))
+        now = time.time()
+        with open(self.status, 'w', encoding='utf-8') as fh:
+            json.dump({'state': 'auth_failed', 'lastError': 'rejected',
+                       'rejectedPasswordHash': pps._hash_password('secret')}, fh)
+        os.utime(self.status, (now + 3600, now + 3600))      # newer than the config setup is about to save
+        args = pps.build_parser().parse_args(
+            ['setup', '--config', self.config, '--url', 'http://127.0.0.1:%d' % self.qbt.port, '--username', 'admin',
+             '--password-file', '--no-interface', '--no-port-check', '--skip-test', '--no-install'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertGreaterEqual(self.qbt.login_attempts, 1)
+
+    def test_status_resolves_the_password_only_when_a_rejection_is_recorded(self):
+        lookups = []
+        patched(self, pps, 'get_password', lambda cfg: (lookups.append(1), 'secret')[1])
+        cfg = pps.load_config(self.config)
+        self.assertIsNone(pps._persisted_rejection(cfg, self.config))      # no status.json: no lookup
+        self.assertEqual(lookups, [])
+        self.record('wrong')
+        self.assertIsNone(pps._persisted_rejection(cfg, self.config))      # recorded, but another password
+        self.assertEqual(len(lookups), 1)
+
+
+class LinuxLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        capture_logs(self)
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+
+    def blocked_home(self):
+        """A support folder that cannot be created, because its parent is a plain file."""
+        blocker = os.path.join(self.tmp.name, 'blocker')
+        with open(blocker, 'w', encoding='utf-8') as fh:
+            fh.write('x')
+        return os.path.join(blocker, 'sub')
+
+    def test_unwritable_support_folder_raises_lock_error_with_a_clean_message(self):
+        patched_env(self, PROTONPORTSYNC_HOME=self.blocked_home())
+        with self.assertRaises(pps.LockError) as ctx:
+            pps.acquire_lock()
+        self.assertIn('Cannot create the lock file', str(ctx.exception))
+
+    def test_run_exits_1_cleanly_when_the_lock_cannot_be_created(self):
+        patched_env(self, PROTONPORTSYNC_HOME=self.blocked_home())
+        args = pps.build_parser().parse_args(['run', '--config', os.path.join(self.tmp.name, 'config.json')])
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pps.cmd_run(args)
+        self.assertEqual(code, 1)
+        self.assertIn('Cannot create the lock file', err.getvalue())
+        self.assertNotIn('Traceback', err.getvalue())
+
+    def test_setup_releases_the_lock_before_the_service_is_installed(self):
+        gw = MockGateway()
+        gw.start()
+        self.addCleanup(gw.close)
+        qbt = MockQbt()
+        self.addCleanup(qbt.close)
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        patched(self, sys, 'stdin', io.StringIO(''))
+        config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(config, dict(pps.DEFAULTS, nat_pmp_gateway='127.0.0.1', nat_pmp_port=gw.port))
+        seen = []
+
+        def fake_install(args):
+            seen.append(pps.acquire_lock())         # True only when setup has let go of the lock
+            pps.release_lock()
+            return 0
+        patched(self, pps, 'cmd_install', fake_install)
+        args = pps.build_parser().parse_args(
+            ['setup', '--config', config, '--url', 'http://127.0.0.1:%d' % qbt.port, '--username', 'admin',
+             '--password-file', '--no-interface', '--no-port-check', '--install'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(seen, [True])
+        self.assertEqual(qbt.prefs['listen_port'], 44139)     # the first sync ran before the install
+
+    def test_setup_prompt_quotes_the_configured_port_check_minutes(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        patched(self, sys, 'stdin', Terminal(''))
+        patched(self, pps, '_yes', lambda prompt, default=True: False)
+        patched(self, pps, '_ask', lambda prompt, default='': default)
+        patched(self, pps, '_once', lambda args, guarded=True: 0)
+        config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(config, dict(pps.DEFAULTS, port_check_minutes=17))
+        args = pps.build_parser().parse_args(['setup', '--config', config, '--password-file', '--skip-test',
+                                              '--no-install'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertIn('Every 17 minutes', out.getvalue())
+
+    def test_port_check_prompt_never_promises_less_than_five_minutes(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        patched(self, sys, 'stdin', Terminal(''))
+        patched(self, pps, '_yes', lambda prompt, default=True: False)
+        patched(self, pps, '_ask', lambda prompt, default='': default)
+        patched(self, pps, '_once', lambda args, guarded=True: 0)
+        config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(config, dict(pps.DEFAULTS, port_check_minutes=2))
+        args = pps.build_parser().parse_args(['setup', '--config', config, '--password-file', '--skip-test',
+                                              '--no-install'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args.func(args)
+        self.assertIn('Every 5 minutes', out.getvalue())
+
+
+class KeyringCacheTests(unittest.TestCase):
+    """Keyring lookups (secret-tool, the fake from setUpModule): a failure waits PASSWORD_RETRY_SECONDS, and a
+    working session reads the keyring once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, remove=('PROTONPORTSYNC_PASSWORD',))
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        capture_logs(self)
+        self.addCleanup(pps.release_lock)
+        reset_keyring()
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.config_path = os.path.join(self.tmp.name, 'config.json')
+        self.cfg = dict(pps.DEFAULTS, webui_url='http://127.0.0.1:%d' % self.qbt.port,
+                        nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port, manage_interface=False)
+        pps.save_config(self.config_path, self.cfg)
+        self.state = pps.State()
+
+    def cycle(self):
+        return pps.sync_cycle(self.cfg, self.state, self.config_path)
+
+    def lookups(self):
+        return sum(1 for line in keyring_calls().splitlines() if line.startswith('lookup'))
+
+    def test_missing_keyring_entry_is_looked_up_once_per_retry_window(self):
+        self.assertFalse(self.cycle())
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.lookups(), 1)
+        self.state.password_failed_until = 0.0
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.lookups(), 2)
+
+    def test_working_keyring_session_reads_the_keyring_once(self):
+        self.assertTrue(pps.store_password_keyring('admin', 'secret'))
+        before = self.lookups()
+        for _ in range(3):
+            self.assertTrue(self.cycle())
+        self.assertEqual(self.lookups() - before, 1)
+
+
+class PortChangeRecordingTests(unittest.TestCase):
+    """A listen_port that qBittorrent accepted is recorded (hook and last_applied_port) even when the interface
+    is then refused, and even when the read-back after the write fails."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        self.sysfs = tempfile.TemporaryDirectory()
+        self.addCleanup(self.sysfs.cleanup)
+        make_sysfs(self.sysfs.name)
+        patched(self, pps, 'SYSFS_NET', self.sysfs.name)
+        patched(self, pps, 'run_command', lambda args, timeout=10, input_text=None: (0, ROUTE_PROTON0))
+        capture_logs(self)
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.hook_out = os.path.join(self.tmp.name, 'hook-calls.txt')
+        hook = os.path.join(self.tmp.name, 'hook.sh')
+        with open(hook, 'w', encoding='utf-8') as fh:
+            fh.write('#!/bin/sh\necho "$PPS_OLD_PORT->$PPS_NEW_PORT" >> "%s"\n' % self.hook_out)
+        os.chmod(hook, 0o755)
+        self.config_path = os.path.join(self.tmp.name, 'config.json')
+        self.cfg = dict(pps.DEFAULTS, webui_url='http://127.0.0.1:%d' % self.qbt.port,
+                        nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port, on_port_change=hook)
+        pps.save_config(self.config_path, self.cfg)
+        self.state = pps.State()
+        self.addCleanup(pps.release_lock)
+
+    def cycle(self):
+        return pps.sync_cycle(self.cfg, self.state, self.config_path)
+
+    def hook_calls(self):
+        if not os.path.exists(self.hook_out):
+            return []
+        with open(self.hook_out, encoding='utf-8') as fh:
+            return fh.read().split()
+
+    def test_port_change_is_recorded_when_the_interface_is_refused(self):
+        self.qbt.reject_keys = {'current_network_interface'}
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'error')
+        self.assertEqual(self.hook_calls(), ['51274->44139'])
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 44139)
+
+    def test_port_change_is_recorded_when_the_read_back_fails(self):
+        original = pps.Qbt.preferences
+        reads = []
+
+        def flaky_read_back(client):
+            reads.append(1)
+            if len(reads) == 2:                    # the read after set_preferences
+                raise pps.QbtUnreachable('read-back failed (test double)')
+            return original(client)
+        patched(self, pps.Qbt, 'preferences', flaky_read_back)
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.qbt.prefs['listen_port'], 44139)    # the write was accepted
+        self.assertEqual(self.hook_calls(), ['51274->44139'])
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 44139)
+
+
+class ConfigConflictLinuxTests(unittest.TestCase):
+    def test_conflicting_config_values_warn_on_stderr_and_the_later_one_is_used(self):
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pps.main(['--config', '/a/config.json', 'print-unit', '--config', '/b/config.json'])
+        self.assertEqual(code, 0)
+        self.assertIn('Warning: --config is given before and after', err.getvalue())
+        self.assertIn('/b/config.json', out.getvalue())
+        self.assertNotIn('/a/config.json', out.getvalue())
+
+    def test_equal_config_values_give_no_warning(self):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            pps.main(['--config', '/a/config.json', 'print-unit', '--config', '/a/config.json'])
+        self.assertEqual(err.getvalue(), '')
+
+
+class UninstallPurgeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.app = os.path.join(root, 'app')
+        self.logs = os.path.join(root, 'logs')
+        patched_env(self, PROTONPORTSYNC_HOME=self.app, PROTONPORTSYNC_LOGDIR=self.logs,
+                    XDG_CONFIG_HOME=os.path.join(root, 'xdg'), HOME=os.path.join(root, 'home'),
+                    remove=('PROTONPORTSYNC_PASSWORD',))
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        self.calls = []
+        patched(self, pps, 'run_command', lambda args, timeout=10, input_text=None: (self.calls.append(list(args)), (0, ''))[1])
+        patched(self, pps, 'delete_password', lambda username: self.calls.append(['delete_password', username]))
+        for name in ('config.json', 'config.json.abc.tmp', 'status.json', 'status.json.zz.tmp', 'ProtonPortSync.lock',
+                     'protonportsync.py', 'my.json.q.tmp', 'notes.txt'):
+            touch(os.path.join(self.app, name), 'x')
+        touch(os.path.join(self.app, 'my.json'), '{"username": "alex"}')
+        for name in ('ProtonPortSync.log', 'ProtonPortSync.log.1'):
+            touch(os.path.join(self.logs, name), 'log')
+
+    def test_purge_removes_known_files_temp_leftovers_lock_and_a_custom_config_inside_the_app_folder(self):
+        args = pps.build_parser().parse_args(['uninstall', '--purge', '--config', os.path.join(self.app, 'my.json')])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        for name in ('config.json', 'config.json.abc.tmp', 'status.json', 'status.json.zz.tmp', 'ProtonPortSync.lock',
+                     'protonportsync.py', 'my.json', 'my.json.q.tmp'):
+            self.assertFalse(os.path.exists(os.path.join(self.app, name)), name)
+        for name in ('ProtonPortSync.log', 'ProtonPortSync.log.1'):
+            self.assertFalse(os.path.exists(os.path.join(self.logs, name)), name)
+        self.assertTrue(os.path.exists(os.path.join(self.app, 'notes.txt')))     # not a ProtonPortSync file: kept
+        self.assertIn(['delete_password', 'alex'], self.calls)
+
+    def test_folder_names_with_glob_characters_do_not_reach_other_folders(self):
+        odd = os.path.join(self.tmp.name, 'app[1]')
+        sibling = os.path.join(self.tmp.name, 'app1')
+        touch(os.path.join(odd, 'config.json'))
+        touch(os.path.join(sibling, 'config.json'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            pps._purge_files([(odd, ('config.json',))])
+        self.assertTrue(os.path.exists(os.path.join(sibling, 'config.json')))
+        self.assertFalse(os.path.exists(os.path.join(odd, 'config.json')))
 
 
 if __name__ == '__main__':

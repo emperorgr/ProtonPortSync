@@ -7,6 +7,8 @@ both bound to 127.0.0.1 on port 0.
 
     python3 -m unittest discover -s tests -v
 """
+import contextlib
+import io
 import json
 import logging
 import os
@@ -699,8 +701,207 @@ class ConfigAndSettingsTests(Base):
         pps.save_config(path, dict(self.cfg, username='alex'))
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
-    def test_version_is_0_2_1_beta_1(self):
-        self.assertEqual(pps.__version__, '0.2.1-beta.1')
+    def test_version_is_0_2_2_beta_1(self):
+        self.assertEqual(pps.__version__, '0.2.2-beta.1')
+
+    def test_config_flag_before_and_after_the_command_is_parsed_and_later_wins(self):
+        parser = pps.build_parser()
+        args = parser.parse_args(['--config', '/a/config.json', 'status', '--config', '/b/config.json'])
+        self.assertEqual(args.config, '/b/config.json')
+        self.assertEqual(parser.parse_args(['--config', '/a/config.json', 'once']).config, '/a/config.json')
+
+
+def touch(path, text='x'):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(text)
+
+
+class SafetyBase(Base):
+    """Shared safety tests: the single-instance lock is released after each test, and the log setup done by
+    the commands is replaced by a no-op so the Capture handler keeps receiving the lines."""
+
+    def setUp(self):
+        super().setUp()
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+
+
+class PurgeSafetyTests(SafetyBase):
+    def purge(self, plan):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            pps._purge_files(plan)
+        return out.getvalue()
+
+    def test_purge_removes_only_the_named_files(self):
+        folder = os.path.join(self.dir, 'pps')
+        for name in ('config.json', 'status.json', 'notes.txt'):
+            touch(os.path.join(folder, name))
+        self.purge([(folder, ('config.json', 'status.json'))])
+        self.assertFalse(os.path.exists(os.path.join(folder, 'config.json')))
+        self.assertFalse(os.path.exists(os.path.join(folder, 'status.json')))
+        self.assertTrue(os.path.exists(os.path.join(folder, 'notes.txt')))
+        self.assertTrue(os.path.isdir(folder))
+
+    def test_purge_refuses_root_home_and_relative_folders(self):
+        home = os.path.join(self.dir, 'home')
+        touch(os.path.join(home, 'keep.txt'))
+        touch(os.path.join(self.dir, 'relative', 'dir', 'keep.txt'))     # a real folder, reached by a relative path
+        cwd = os.getcwd()
+        os.chdir(self.dir)
+        self.addCleanup(os.chdir, cwd)
+        patched_env(self, HOME=home)
+        out = self.purge([(home, ('keep.txt',)), (os.sep, ('keep.txt',)), ('relative/dir', ('keep.txt',))])
+        self.assertTrue(os.path.exists(os.path.join(home, 'keep.txt')))
+        self.assertTrue(os.path.isdir(home))
+        self.assertTrue(os.path.exists(os.path.join(self.dir, 'relative', 'dir', 'keep.txt')))
+        self.assertIn('Skipped', out)
+
+    def test_purge_removes_a_folder_only_when_it_is_left_empty(self):
+        folder = os.path.join(self.dir, 'pps')
+        touch(os.path.join(folder, 'config.json'))
+        self.purge([(folder, ('config.json',))])
+        self.assertFalse(os.path.exists(folder))
+
+
+class LockAndBusyRunTests(SafetyBase):
+    def lock_path(self):
+        return os.path.join(self.dir, 'ProtonPortSync.lock')
+
+    def hold_lock(self):
+        """Another process's view of the lock: a second open file description holding flock."""
+        import fcntl
+        holder = os.open(self.lock_path(), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, holder)
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_lock_file_is_private_and_taking_it_again_in_one_process_succeeds(self):
+        self.assertTrue(pps.acquire_lock())
+        self.assertEqual(os.stat(self.lock_path()).st_mode & 0o777, 0o600)
+        self.assertTrue(pps.acquire_lock())
+
+    def test_a_held_lock_is_refused_and_its_file_is_not_truncated(self):
+        with open(self.lock_path(), 'w', encoding='utf-8') as fh:
+            fh.write('owner 4242\n')
+        self.hold_lock()
+        self.assertFalse(pps.acquire_lock())
+        with open(self.lock_path(), encoding='utf-8') as fh:
+            self.assertEqual(fh.read(), 'owner 4242\n')
+
+    def test_run_exits_75_with_a_message_when_another_instance_holds_the_lock(self):
+        self.hold_lock()
+        config = os.path.join(self.dir, 'config.json')          # absent: run must decide before loading it
+        args = pps.build_parser().parse_args(['run', '--config', config])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = pps.cmd_run(args)
+        self.assertEqual(code, 75)
+        self.assertTrue(self.capture.has('already running'))
+        self.assertTrue(self.capture.has('75'))
+
+
+class RejectionGuardTests(CycleBase):
+    """once must not log in again after status.json recorded a rejected password (unless the config changed)."""
+    with_hook = False
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(pps.release_lock)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        patched(self, pps, 'get_password', lambda cfg: 'wrong')
+
+    def run_once(self):
+        args = pps.build_parser().parse_args(['once', '--config', self.config_path])
+        with contextlib.redirect_stdout(io.StringIO()):
+            return pps.cmd_once(args)
+
+    def record_rejection(self, config_newer):
+        now = time.time()
+        status = pps.status_path(self.config_path)
+        data = {'state': 'auth_failed', 'lastError': 'qBittorrent rejected the username or password.'}
+        if hasattr(pps, '_hash_password'):          # the Linux build also records a hash of the rejected password
+            data['rejectedPasswordHash'] = pps._hash_password('wrong')
+        with open(status, 'w', encoding='utf-8') as fh:
+            json.dump(data, fh)
+        os.utime(status, (now - 50, now - 50))
+        config_time = now - 10 if config_newer else now - 100
+        os.utime(self.config_path, (config_time, config_time))
+
+    def test_once_exits_non_zero_without_logging_in_after_a_recorded_rejection(self):
+        self.record_rejection(config_newer=False)
+        self.assertEqual(self.run_once(), 1)
+        self.assertEqual(self.qbt.login_attempts, 0)
+        self.assertTrue(self.capture.has('Not retrying'))
+
+    def test_once_logs_in_again_when_the_config_changed_after_the_rejection(self):
+        self.record_rejection(config_newer=True)
+        self.assertEqual(self.run_once(), 1)                 # still the wrong password
+        self.assertEqual(self.qbt.login_attempts, 1)
+
+
+class PasswordCacheTests(CycleBase):
+    """The password is looked up through get_password; a failed lookup waits PASSWORD_RETRY_SECONDS and a
+    working session never looks it up again."""
+    with_hook = False
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(pps.release_lock)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        self.password = None
+        self.lookups = 0
+
+        def fake_lookup(cfg):
+            self.lookups += 1
+            if self.password is None:
+                raise pps.ConfigError('Password not found (test double).')
+            return self.password
+        patched(self, pps, 'get_password', fake_lookup)
+
+    def test_retry_window_is_sixty_seconds(self):
+        self.assertEqual(pps.PASSWORD_RETRY_SECONDS, 60)
+
+    def test_failed_lookup_is_not_repeated_within_the_retry_window(self):
+        self.assertFalse(self.cycle())
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.lookups, 1)
+        self.assertEqual(self.state.cycle['state'], 'error')
+        self.state.password_failed_until = 0.0            # the window has passed
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.lookups, 2)
+
+    def test_working_session_does_not_look_the_password_up_on_every_cycle(self):
+        self.password = 'secret'
+        self.assertTrue(self.cycle())
+        self.assertTrue(self.cycle())
+        settled = self.lookups
+        for _ in range(3):
+            self.assertTrue(self.cycle())
+        self.assertEqual(self.lookups, settled)          # steady state: the lookups stop
+        self.assertLessEqual(self.lookups, 2)            # macOS re-reads once after its own config write
+        self.assertEqual(self.qbt.logins, 1)
+
+
+class MaskSharedTests(Base):
+    def test_bare_double_colon_and_loopback_ipv6_are_left_alone(self):
+        text = 'a :: b, loopback ::1, bracketed [::1]:8080'
+        self.assertEqual(pps.mask_text(text), text)
+
+    def test_ipv6_masking_stays_fast_on_hostile_input(self):
+        for text in (':' * 60000 + 'z', 'a:' * 40000 + 'z', '1:2:3:' * 15000 + 'x'):
+            started = time.time()
+            pps.mask_text(text)
+            self.assertLess(time.time() - started, 5)
+
+
+class BundleModeTests(Base):
+    def test_support_bundle_zip_is_mode_600(self):
+        cfg_path = os.path.join(self.dir, 'config.json')
+        pps.save_config(cfg_path, dict(self.cfg, username='alex'))
+        out_dir = os.path.join(self.dir, 'out')
+        os.makedirs(out_dir)
+        path = pps.make_support_bundle(dict(self.cfg, username='alex'), make_snap(), cfg_path, out_dir)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
 
 if __name__ == '__main__':

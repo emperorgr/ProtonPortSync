@@ -25,8 +25,9 @@
     with public IP addresses removed, to attach to a bug report. Saved on your Desktop.
 
 .PARAMETER IntervalSeconds
-    Poll interval for the background loop, in seconds (minimum 5). When omitted, the
-    IntervalSeconds value in config.json is used (20 if that is missing too).
+    Poll interval for the background loop, in seconds. 0 or omitted means: use the
+    IntervalSeconds value in config.json; if that is also 0 or missing, 20 is used.
+    The final value is never below 5 seconds (a lower value is raised to 5).
 
 .PARAMETER CheckUpdate
     Check GitHub for a newer release and report it, without installing.
@@ -55,7 +56,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Security
 
-$script:Version = '1.3.1'
+$script:Version = '1.3.2'
 
 # Self-updater (optional: the engine works without this file).
 $script:InstallDir = $PSScriptRoot
@@ -104,7 +105,7 @@ function Get-Config {
     if (-not (Test-Path -LiteralPath $ConfigPath)) {
         throw "Config not found: $ConfigPath. Run ProtonPortSync.Setup.ps1 first."
     }
-    $raw = Get-Content -LiteralPath $ConfigPath -Raw
+    $raw = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8
     $cfg = $raw | ConvertFrom-Json
     $def = Get-DefaultConfig
     foreach ($p in $def.PSObject.Properties) {
@@ -487,15 +488,29 @@ function Invoke-SyncCycle {
     $verify = Test-PortForwarded -Config $Config -Port $found.Port
     $vpnIp  = Get-VpnPublicIp -Config $Config
 
+    # These two warnings repeat every cycle while the result is unchanged. They are logged only
+    # when their result (port, TCP, UDP) differs from the last one logged, so the log is not
+    # flooded by warnings that alternate with the OK lines.
     if (-not $verify.Ok) {
+        $sig = '{0}|{1}|{2}' -f $found.Port, $verify.Tcp, $verify.Udp
         if (-not $fresh) {
             $script:Cycle.State = 'port_unverified'
-            Write-Log ("Port {0} could not be verified (TCP={1} UDP={2}) and the log entry is stale. Skipping." -f
-                       $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
+            if ($script:LastStaleSig -ne $sig) {
+                $script:LastStaleSig = $sig
+                Write-Log ("Port {0} could not be verified (TCP={1} UDP={2}) and the log entry is stale. Skipping." -f
+                           $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
+            }
             return $false
         }
-        Write-Log ("Port {0} not confirmed by NAT-PMP (TCP={1} UDP={2}); log entry is fresh. Proceeding." -f
-                   $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
+        if ($script:LastVerifySig -ne $sig) {
+            $script:LastVerifySig = $sig
+            Write-Log ("Port {0} not confirmed by NAT-PMP (TCP={1} UDP={2}); log entry is fresh. Proceeding." -f
+                       $found.Port, $verify.Tcp, $verify.Udp) 'WARN'
+        }
+    }
+    else {
+        $script:LastVerifySig = ''
+        $script:LastStaleSig = ''
     }
 
     if ($script:LastDetectedPort -ne $found.Port) {
@@ -770,17 +785,30 @@ function Invoke-Main {
 
         if ($Once) {
             Write-Log 'Running single sync cycle.'
-            $onceResult = Invoke-SyncCycle -Config $config
+            if (Test-AuthFailedFromStatusFile -Config $config) {
+                # Same guard as the background loop: a rejected password is not retried (each
+                # failed login counts towards qBittorrent's ban) until config.json changes.
+                $script:Cycle = [pscustomobject]@{
+                    State = 'auth_failed'; InSync = $false; VpnConnected = $false
+                    VpnPort = $null; QbtPort = $null
+                    Error = 'qBittorrent rejected the username or password.'
+                }
+                Write-Log 'qBittorrent rejected the username or password earlier and the configuration has not changed; not logging in again. Re-run ProtonPortSync.Setup.ps1.' 'ERROR'
+                $onceResult = $false
+            }
+            else {
+                $onceResult = Invoke-SyncCycle -Config $config
+            }
             if ($script:ToolsLoaded) { try { Write-StatusFile -Config $config -Cycle $script:Cycle -Path (Get-StatusFilePath -ConfigPath $ConfigPath) -Force } catch { } }
             return $onceResult
         }
 
         # --- background loop -----------------------------------------------
-        # Parameter first, then config.json, then 20 seconds.
+        # Parameter first, then config.json, then 20 seconds (0 means "not set").
         $interval = 20
         if ($IntervalSeconds -gt 0) { $interval = $IntervalSeconds }
         elseif ([int]$config.IntervalSeconds -gt 0) { $interval = [int]$config.IntervalSeconds }
-        if ($interval -lt 5) { $interval = 5 }
+        if ($interval -lt 5) { $interval = 5 }   # applied to the final value, whatever its source
 
         Write-Log "ProtonPortSync $script:Version started (interval ${interval}s, WebUI $($config.WebUiUrl))."
 
@@ -807,19 +835,24 @@ function Invoke-Main {
 
         # Probation is timed with a stopwatch, which is not affected by wall-clock changes.
         $probation = [System.Diagnostics.Stopwatch]::StartNew()
-        $script:SuccessfulCycles = 0
+        $script:SuccessfulCycles = 0       # cycles that ended 'in_sync' (the port is applied and confirmed)
+        $script:HealthyCycles = 0          # cycles with no exception and no 'error' (the loop is alive and sound)
+        $script:UnhandledCycleErrors = 0   # cycles that threw an exception out of Invoke-SyncCycle
+        $attemptsReset = $false
         $lastHeartbeat = Get-Date
         while ($true) {
             try { $config = Get-Config } catch { }   # keep the last good config if the file is mid-write
             $inSync = $false
             try {
                 $inSync = Invoke-SyncCycle -Config $config
-                if ($script:Cycle -and ($script:Cycle.State -notin @('error', 'qbt_banned', 'auth_failed', 'qbt_unreachable'))) {
-                    $script:SuccessfulCycles++
+                if ($script:Cycle) {
+                    if ($script:Cycle.State -eq 'in_sync') { $script:SuccessfulCycles++ }
+                    if ($script:Cycle.State -ne 'error') { $script:HealthyCycles++ }
                 }
             }
             catch {
                 # An unexpected error in one cycle must not end the service.
+                $script:UnhandledCycleErrors++
                 if ($script:Cycle) { $script:Cycle.State = 'error'; $script:Cycle.Error = $_.Exception.Message }
                 Write-Log "Sync cycle failed: $($_.Exception.Message)" 'ERROR'
             }
@@ -830,11 +863,25 @@ function Invoke-Main {
                 } catch { }
             }
 
-            # A freshly installed version is confirmed once it has run for 3 minutes AND
-            # completed 3 sync cycles without an error.
-            if ($updatePending -and ($probation.Elapsed.TotalMinutes -ge 3) -and ($script:SuccessfulCycles -ge 3)) {
+            # A freshly installed version is confirmed when either:
+            #  - it has run 3 minutes AND 3 cycles ended in_sync (the port really was applied), or
+            #  - it has run 30 minutes AND 30 cycles were healthy (no exception, no 'error'), which
+            #    covers a loop that is alive while the environment is not ready (e.g. qBittorrent
+            #    closed, or no VPN port announced).
+            $elapsedMin = $probation.Elapsed.TotalMinutes
+            if ($updatePending -and (
+                    (($elapsedMin -ge 3) -and ($script:SuccessfulCycles -ge 3)) -or
+                    (($elapsedMin -ge 30) -and ($script:HealthyCycles -ge 30)))) {
                 $updatePending = $false
                 try { Confirm-UpdateHealthy } catch { }
+            }
+
+            # A pending version that has run 10 minutes with no unhandled exception gets its
+            # start count reset (once per process), so restarts with qBittorrent closed cannot
+            # reach the rollback limit by themselves.
+            if ($updatePending -and (-not $attemptsReset) -and ($elapsedMin -ge 10) -and ($script:UnhandledCycleErrors -eq 0)) {
+                $attemptsReset = $true
+                try { [void](Reset-UpdateStartAttempts) } catch { }
             }
 
             # Automatic update check (every UpdateCheckHours; persisted across restarts).

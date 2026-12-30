@@ -1,11 +1,12 @@
 #Requires -Version 5.1
 # LIVE validation of the detection layer. It is NOT offline: it needs ProtonVPN connected with a
-# forwarded port, sends NAT-PMP requests to the VPN gateway (10.2.0.1:5351), and section 5 runs
-# -Status, which contacts qBittorrent at the WebUiUrl. The password is deliberately left empty, so
-# section 5 only checks that the status report is printed, whatever qBittorrent answers.
+# forwarded port and sends NAT-PMP requests to the VPN gateway (10.2.0.1:5351). Section 5 runs -Status
+# against a loopback port with nothing listening, so no login (and no password) is ever sent to a real
+# qBittorrent. The status report is still printed, and that is what section 5 checks.
 $ErrorActionPreference = 'Stop'
 $engine = Join-Path $PSScriptRoot 'ProtonPortSync.ps1'
-. $engine -ConfigPath (Join-Path $env:TEMP 'pps-test-config.json') -Once
+# Dot-sourcing only loads the engine's functions: its switches (-Once, -Status) are not run here.
+. $engine -ConfigPath (Join-Path $env:TEMP 'pps-test-config.json')
 
 $cfg = [pscustomobject]@{
     WebUiUrl          = 'http://127.0.0.1:8080'
@@ -39,9 +40,15 @@ $b = Test-PortForwarded -Config $cfg -Port $bogus
 Write-Host ("port {0} -> TCP={1} UDP={2} OK={3} (expected False)" -f $bogus, $b.Tcp, $b.Udp, $b.Ok)
 if ($b.Ok) { Write-Host 'WARN: unexpected confirmation' -ForegroundColor Yellow } else { Write-Host 'PASS: correctly rejected' -ForegroundColor Green }
 
-Write-Host "`n--- 5. Status command against live qBittorrent ---" -ForegroundColor Cyan
+Write-Host "`n--- 5. Status command (no login is attempted) ---" -ForegroundColor Cyan
+# A free loopback port with nothing listening: -Status fails to reach qBittorrent, so an empty password
+# is never sent to a real instance (every failed login counts towards qBittorrent's ban).
+$listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+$listener.Start()
+$closedPort = ([System.Net.IPEndPoint]$listener.LocalEndpoint).Port
+$listener.Stop()
+$cfg.WebUiUrl = "http://127.0.0.1:$closedPort"
 $tmpCfg = Join-Path $env:TEMP 'pps-status-config.json'
-$cfg | Add-Member -NotePropertyName PasswordProtected -NotePropertyValue '' -Force
 $cfg | ConvertTo-Json | Set-Content -LiteralPath $tmpCfg -Encoding UTF8
 $statusText = (& $engine -ConfigPath $tmpCfg -Status *>&1 | Out-String)
 Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue

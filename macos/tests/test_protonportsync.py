@@ -5,7 +5,10 @@ sync_cycle against a mock qBittorrent WebAPI and a mock ProtonVPN NAT-PMP gatewa
 
 The mocks here are shared with test_extras.py, which is identical in the macos/ and linux/ folders.
 """
+import contextlib
+import gc
 import http.server
+import io
 import json
 import logging
 import os
@@ -18,6 +21,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import warnings
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
@@ -60,6 +64,12 @@ def patched_env(testcase, remove=(), **values):
     testcase.addCleanup(patcher.stop)
     for name in remove:
         os.environ.pop(name, None)
+
+
+def touch(path, text='x'):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w', encoding='utf-8') as fh:
+        fh.write(text)
 
 
 class Capture(logging.Handler):
@@ -380,6 +390,331 @@ class EndToEndTests(unittest.TestCase):
         self.qbt.close()
         self.assertFalse(self.cycle())
         self.assertEqual(self.state.cycle['state'], 'qbt_unreachable')
+
+
+class MacSetupLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        capture_logs(self)
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+        patched(self, pps, 'is_macos', lambda: True)
+        patched(self, pps, 'store_password', lambda username, password: True)
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(self.config, dict(pps.DEFAULTS, nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port))
+
+    def test_setup_releases_the_lock_before_the_launch_agent_is_installed(self):
+        seen = []
+
+        def fake_install(args):
+            seen.append(pps.acquire_lock())         # True only when setup has let go of the lock
+            pps.release_lock()
+            return 0
+        patched(self, pps, 'cmd_install', fake_install)
+        args = pps.build_parser().parse_args(
+            ['setup', '--config', self.config, '--url', 'http://127.0.0.1:%d' % self.qbt.port, '--username', 'admin',
+             '--no-interface', '--no-port-check', '--skip-test', '--install'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.qbt.prefs['listen_port'], 44139)      # the first sync ran before the install
+
+    def test_setup_first_sync_logs_in_even_when_a_rejection_is_recorded(self):
+        patched(self, sys, 'stdin', io.StringIO(''))
+        now = time.time()
+        with open(pps.status_path(self.config), 'w', encoding='utf-8') as fh:
+            json.dump({'state': 'auth_failed', 'lastError': 'rejected'}, fh)
+        os.utime(pps.status_path(self.config), (now + 3600, now + 3600))   # newer than the config setup saves
+        args = pps.build_parser().parse_args(
+            ['setup', '--config', self.config, '--url', 'http://127.0.0.1:%d' % self.qbt.port, '--username', 'admin',
+             '--no-interface', '--no-port-check', '--skip-test', '--no-install'])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertGreaterEqual(self.qbt.login_attempts, 1)
+
+    def test_setup_prompt_quotes_the_configured_port_check_minutes(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        patched(self, sys, 'stdin', Terminal(''))
+        patched(self, pps, '_yes', lambda prompt, default=True: False)
+        patched(self, pps, '_ask', lambda prompt, default='': default)
+        patched(self, pps, 'cmd_once', lambda args: 0)
+        pps.save_config(self.config, dict(pps.DEFAULTS, port_check_minutes=17))
+        args = pps.build_parser().parse_args(['setup', '--config', self.config, '--skip-test', '--no-install'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(args.func(args), 0)
+        self.assertIn('Every 17 minutes', out.getvalue())
+
+    def test_port_check_prompt_never_promises_less_than_five_minutes(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+        patched(self, sys, 'stdin', Terminal(''))
+        patched(self, pps, '_yes', lambda prompt, default=True: False)
+        patched(self, pps, '_ask', lambda prompt, default='': default)
+        patched(self, pps, 'cmd_once', lambda args: 0)
+        pps.save_config(self.config, dict(pps.DEFAULTS, port_check_minutes=2))
+        args = pps.build_parser().parse_args(['setup', '--config', self.config, '--skip-test', '--no-install'])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            args.func(args)
+        self.assertIn('Every 5 minutes', out.getvalue())
+
+
+class MacLockTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        self.logs = capture_logs(self)
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+
+    def blocked_home(self):
+        """A support folder that cannot be created, because its parent is a plain file."""
+        blocker = os.path.join(self.tmp.name, 'blocker')
+        with open(blocker, 'w', encoding='utf-8') as fh:
+            fh.write('x')
+        return os.path.join(blocker, 'sub')
+
+    def test_acquiring_again_in_the_same_process_succeeds_without_a_resource_warning(self):
+        self.assertTrue(pps.acquire_lock())
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            self.assertTrue(pps.acquire_lock())
+            gc.collect()
+        self.assertEqual([w for w in caught if issubclass(w.category, ResourceWarning)], [])
+
+    def test_unwritable_support_folder_raises_lock_error_with_a_clean_message(self):
+        patched_env(self, PROTONPORTSYNC_HOME=self.blocked_home())
+        with self.assertRaises(pps.LockError) as ctx:
+            pps.acquire_lock()
+        self.assertIn('Cannot create the lock file', str(ctx.exception))
+
+    def test_run_exits_1_cleanly_when_the_lock_cannot_be_created(self):
+        patched_env(self, PROTONPORTSYNC_HOME=self.blocked_home())
+        args = pps.build_parser().parse_args(['run', '--config', os.path.join(self.tmp.name, 'config.json')])
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            code = pps.cmd_run(args)
+        self.assertEqual(code, 1)
+        self.assertIn('Cannot create the lock file', err.getvalue())
+
+    def test_once_warns_and_carries_on_when_the_lock_cannot_be_created(self):
+        patched_env(self, PROTONPORTSYNC_HOME=self.blocked_home())
+        config = os.path.join(self.tmp.name, 'config.json')
+        pps.save_config(config, dict(pps.DEFAULTS))
+        patched(self, pps, 'sync_cycle', lambda cfg, state, path: True)
+        patched(self, pps, 'write_status', lambda *args, **kwargs: None)
+        args = pps.build_parser().parse_args(['once', '--config', config])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        self.assertTrue(self.logs.has('Cannot create the lock file'))
+
+
+class MacKeychainCacheTests(unittest.TestCase):
+    """Keychain lookups go through the real get_password; run_command is replaced, so no Keychain is touched."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, remove=('PROTONPORTSYNC_PASSWORD',))
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        capture_logs(self)
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+        patched(self, pps, 'is_macos', lambda: True)
+        self.keychain = []
+        self.keychain_result = (44, '')          # 44 = item not found
+
+        def fake_run(args, timeout=10):
+            if list(args[:2]) == ['/usr/bin/security', 'find-generic-password']:
+                self.keychain.append(list(args))
+                return self.keychain_result
+            return (1, '')
+        patched(self, pps, 'run_command', fake_run)
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.config_path = os.path.join(self.tmp.name, 'config.json')
+        self.cfg = dict(pps.DEFAULTS, webui_url='http://127.0.0.1:%d' % self.qbt.port,
+                        nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port, manage_interface=False)
+        pps.save_config(self.config_path, self.cfg)
+        self.state = pps.State()
+
+    def cycle(self):
+        return pps.sync_cycle(self.cfg, self.state, self.config_path)
+
+    def test_failed_keychain_lookup_is_not_repeated_for_sixty_seconds(self):
+        self.assertFalse(self.cycle())
+        self.assertFalse(self.cycle())
+        self.assertEqual(len(self.keychain), 1)
+        self.state.password_failed_until = 0.0            # the window has passed
+        self.assertFalse(self.cycle())
+        self.assertEqual(len(self.keychain), 2)
+
+    def test_successful_session_does_not_reread_the_keychain_on_every_cycle(self):
+        self.keychain_result = (0, 'secret\n')
+        self.assertTrue(self.cycle())
+        self.assertTrue(self.cycle())
+        settled = len(self.keychain)
+        for _ in range(3):
+            self.assertTrue(self.cycle())
+        self.assertEqual(len(self.keychain), settled)    # steady state: no more Keychain reads
+        self.assertLessEqual(len(self.keychain), 2)      # one re-read follows the first config write
+        self.assertEqual(self.qbt.logins, 1)
+
+
+class MacPortChangeRecordingTests(unittest.TestCase):
+    """A listen_port that qBittorrent accepted is recorded (hook and last_applied_port) even when the interface
+    is then refused, and even when the read-back after the write fails."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        patched_env(self, PROTONPORTSYNC_HOME=self.tmp.name, PROTONPORTSYNC_PASSWORD='secret')
+        patched(self, pps, 'NATPMP_TIMEOUT', 0.3)
+        patched(self, pps, 'NATPMP_TRIES', 1)
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        patched(self, pps, 'run_command', lambda args, timeout=10: (0, ROUTE_UTUN4))
+        capture_logs(self)
+        pps.release_lock()
+        self.addCleanup(pps.release_lock)
+        self.gw = MockGateway()
+        self.gw.start()
+        self.addCleanup(self.gw.close)
+        self.qbt = MockQbt()
+        self.addCleanup(self.qbt.close)
+        self.hook_out = os.path.join(self.tmp.name, 'hook-calls.txt')
+        hook = os.path.join(self.tmp.name, 'hook.sh')
+        with open(hook, 'w', encoding='utf-8') as fh:
+            fh.write('#!/bin/sh\necho "$PPS_OLD_PORT->$PPS_NEW_PORT" >> "%s"\n' % self.hook_out)
+        os.chmod(hook, 0o755)
+        self.config_path = os.path.join(self.tmp.name, 'config.json')
+        self.cfg = dict(pps.DEFAULTS, webui_url='http://127.0.0.1:%d' % self.qbt.port,
+                        nat_pmp_gateway='127.0.0.1', nat_pmp_port=self.gw.port, on_port_change=hook)
+        pps.save_config(self.config_path, self.cfg)
+        self.state = pps.State()
+
+    def cycle(self):
+        return pps.sync_cycle(self.cfg, self.state, self.config_path)
+
+    def hook_calls(self):
+        if not os.path.exists(self.hook_out):
+            return []
+        with open(self.hook_out, encoding='utf-8') as fh:
+            return fh.read().split()
+
+    def test_port_change_is_recorded_when_the_interface_is_refused(self):
+        self.qbt.reject_keys = {'current_network_interface'}
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.state.cycle['state'], 'error')
+        self.assertEqual(self.hook_calls(), ['51274->44139'])
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 44139)
+
+    def test_port_change_is_recorded_when_the_read_back_fails(self):
+        original = pps.Qbt.preferences
+        reads = []
+
+        def flaky_read_back(client):
+            reads.append(1)
+            if len(reads) == 2:                    # the read after set_preferences
+                raise pps.QbtUnreachable('read-back failed (test double)')
+            return original(client)
+        patched(self, pps.Qbt, 'preferences', flaky_read_back)
+        self.assertFalse(self.cycle())
+        self.assertEqual(self.qbt.prefs['listen_port'], 44139)
+        self.assertEqual(self.hook_calls(), ['51274->44139'])
+        self.assertEqual(pps.load_config(self.config_path)['last_applied_port'], 44139)
+
+
+class MacUrlMaskingTests(unittest.TestCase):
+    def test_remote_url_loses_path_query_and_fragment(self):
+        self.assertEqual(pps.mask_text('open http://qb.example.net:9090/api/v2?token=abc#frag now'),
+                         'open http://(remote-host):9090 now')
+
+    def test_bracket_after_a_remote_url_is_kept(self):
+        self.assertEqual(pps.mask_text('[http://qb.example.net/x]'), '[http://(remote-host)]')
+
+    def test_other_remote_urls_lose_their_path_too(self):
+        text = pps.mask_text('see http://other.example.org/secret/path?tok=1 now')
+        self.assertNotIn('secret', text)
+        self.assertNotIn('tok=1', text)
+
+
+class MacConfigConflictTests(unittest.TestCase):
+    def test_conflicting_config_values_warn_on_stderr_and_the_later_one_is_used(self):
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = pps.main(['--config', '/a/config.json', 'print-plist', '--config', '/b/config.json'])
+        self.assertEqual(code, 0)
+        self.assertIn('Warning: --config is given before and after', err.getvalue())
+        self.assertIn('/b/config.json', out.getvalue())
+        self.assertNotIn('/a/config.json', out.getvalue())
+
+    def test_equal_config_values_give_no_warning(self):
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            pps.main(['--config', '/a/config.json', 'print-plist', '--config', '/a/config.json'])
+        self.assertEqual(err.getvalue(), '')
+
+
+class MacPurgeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = self.tmp.name
+        self.app = os.path.join(root, 'app')
+        self.logs = os.path.join(root, 'logs')
+        patched_env(self, PROTONPORTSYNC_HOME=self.app, PROTONPORTSYNC_LOGDIR=self.logs,
+                    HOME=os.path.join(root, 'home'), remove=('PROTONPORTSYNC_PASSWORD',))
+        patched(self, pps, 'setup_logging', lambda quiet: None)
+        patched(self, pps, 'is_macos', lambda: True)
+        patched(self, pps, 'plist_path', lambda: os.path.join(root, 'LaunchAgents', 'x.plist'))
+        self.calls = []
+        patched(self, pps, 'run_command', lambda args, timeout=10: (self.calls.append(list(args)), (0, ''))[1])
+        patched(self, pps, 'delete_password', lambda username: self.calls.append(['delete_password', username]))
+
+    def test_folder_names_with_glob_characters_only_touch_their_own_folder(self):
+        odd = os.path.join(self.tmp.name, 'app[1]')
+        sibling = os.path.join(self.tmp.name, 'app1')
+        touch(os.path.join(odd, 'config.json'))
+        touch(os.path.join(sibling, 'config.json'))
+        with contextlib.redirect_stdout(io.StringIO()):
+            pps._purge_files([(odd, ('config.json',))])
+        self.assertTrue(os.path.exists(os.path.join(sibling, 'config.json')))
+        self.assertFalse(os.path.exists(os.path.join(odd, 'config.json')))
+
+    def test_uninstall_purge_removes_known_files_and_a_custom_config_inside_the_app_folder(self):
+        for name in ('config.json', 'status.json', 'protonportsync.py', 'ProtonPortSync.lock', 'notes.txt'):
+            touch(os.path.join(self.app, name))
+        touch(os.path.join(self.app, 'my.json'), '{"username": "alex"}')
+        touch(os.path.join(self.logs, 'ProtonPortSync.log'))
+        args = pps.build_parser().parse_args(['uninstall', '--purge', '--config', os.path.join(self.app, 'my.json')])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(args.func(args), 0)
+        for name in ('config.json', 'status.json', 'protonportsync.py', 'ProtonPortSync.lock', 'my.json'):
+            self.assertFalse(os.path.exists(os.path.join(self.app, name)), name)
+        self.assertFalse(os.path.exists(os.path.join(self.logs, 'ProtonPortSync.log')))
+        self.assertTrue(os.path.exists(os.path.join(self.app, 'notes.txt')))
+        self.assertIn(['delete_password', 'alex'], self.calls)
 
 
 if __name__ == '__main__':

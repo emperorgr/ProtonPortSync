@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [ '**' ]
+    branches: [ main ]
   pull_request:
   workflow_dispatch:
 
@@ -63,6 +63,8 @@ jobs:
 
       - name: Updater tests against the real GitHub releases
         shell: powershell
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: .\Test-Updater.ps1 -Live
 
       - name: Ensure generated files are not committed

@@ -37,10 +37,11 @@ Safety rules:
   interface, the state is `error` and `in_sync` is false.
 * Nothing is written when qBittorrent is already correct.
 * A wrong Web UI password is tried **once**, then it stops until you run `setup` again, so
-  qBittorrent cannot ban your IP.
+  qBittorrent cannot ban your IP. `once` follows the same rule. A changed password (keyring entry,
+  password file or `PROTONPORTSYNC_PASSWORD`) is tried again.
 * Your password goes into the **desktop keyring** (libsecret) when available, otherwise into
   a file that only your user can read (mode 600). It is never put in the config file or on a
-  command line.
+  command line. A failed keyring or file lookup is not repeated for 60 seconds.
 
 You can turn the interface handling off during setup (`--no-interface`).
 
@@ -81,7 +82,9 @@ You can turn the interface handling off during setup (`--no-interface`).
 
 Where things live (XDG standard): settings in `~/.config/protonportsync`, the service's own copy
 of the script in `~/.local/share/protonportsync`, logs in `~/.local/state/protonportsync`.
-You can delete the download folder afterwards.
+You can delete the download folder afterwards. If you set `PROTONPORTSYNC_HOME` or `PROTONPORTSYNC_LOGDIR`
+when you run `install`, they are written into the unit as quoted `Environment=` values.
+`setup` releases its own lock before it starts the service, so the new service can take it.
 
 **Headless machine?** A user service normally stops when you log out. Run
 `loginctl enable-linger` once and it keeps running.
@@ -155,7 +158,7 @@ banned, random port on, UPnP on, qBittorrent not bound to the VPN tunnel, port m
 change, and at least every 5 minutes. Handy for your own scripts, widgets or monitoring:
 
 ```json
-{ "version": "0.2.1-beta.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
+{ "version": "0.2.2-beta.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
   "forwardedPort": 51820, "qbittorrentPort": 51820, "lastPortChangeUtc": "2026-11-28T09:14:02Z",
   "lastError": null, "portReachable": null, "portCheckedUtc": null, "updatedUtc": "2026-11-28T09:20:10Z" }
 ```
@@ -165,9 +168,11 @@ answered but UDP and TCP do not give a usable, matching port), `iface_missing` (
 `qbt_unreachable`, `auth_failed`, `qbt_banned` or `error` (for example qBittorrent refused the port or
 the interface). Turn the file off with `"status_file": false` in `config.json`.
 
-**`status` and a rejected password.** `status` does not retry a rejected password. If `status.json` records
-`auth_failed` and neither `config.json` nor the password file has changed since, it reports that and does not
-log in again.
+**`status` and `once` with a rejected password.** Neither retries a rejected password. If `status.json` records
+`auth_failed` and neither `config.json` nor the password file has changed since, they report that and do not
+log in again. `status.json` then also holds `rejectedPasswordHash`: 16 hex characters of the SHA-256 of the
+rejected password, so the tool can tell whether it is still the same password. The password itself is not
+stored. In a support bundle the value is replaced with `(removed)`. `setup` always tries the password it has just saved.
 
 **Run your own script when the port changes.** Set `on_port_change` in `config.json` to the full path of
 an executable script or program (or a `.py` file). It runs after qBittorrent has accepted a new port and is
@@ -194,8 +199,10 @@ answer is never treated as "closed". That service sees your VPN IP address and t
 * `status.json`,
 * the recent log: `ProtonPortSync.log` and `ProtonPortSync.log.1` (last 1000 lines of each).
 
-Masked: your user name, public IP addresses, IPv6 addresses (except `::1`), remote hostnames and
-credentials in URLs, and your home folder path. Look inside before you share it.
+The zip is created with mode 600 (readable only by your user).
+
+Masked: your user name, public IP addresses, IPv6 addresses (except `::1`), remote hostnames, the path and
+query of a remote WebUI URL, credentials in URLs, and your home folder path. Look inside before you share it.
 
 ## Tunnel detection
 
@@ -221,8 +228,9 @@ python3 protonportsync.py uninstall --purge    # also delete settings, saved pas
 ```
 
 `--purge` deletes only the files the tool creates (`config.json`, `password`, `status.json`, the lock file,
-`ProtonPortSync.log` and `ProtonPortSync.log.1`), and a folder only if it is then empty. It refuses to touch
-`/` or your home folder. A settings file you pointed to outside those folders is kept and reported.
+`ProtonPortSync.log` and `ProtonPortSync.log.1`), plus leftover `*.tmp` files from them. A folder is removed
+only if it is then empty. It refuses to touch `/` or your home folder. A `--config` file inside those folders is
+removed with them; a settings file outside them is kept and reported.
 
 ## Troubleshooting
 
@@ -232,6 +240,7 @@ python3 protonportsync.py uninstall --purge    # also delete settings, saved pas
 | Gateway answers but ports differ or are missing (state `port_unverified`) | Nothing is written. Reconnect the VPN to get a fresh port. |
 | `Could not find the VPN tunnel interface` (state `iface_missing`) | Port sync still works, but the interface is not changed. Run `ip -o route get 10.2.0.1` while connected and report the output. |
 | `qBittorrent did not accept network interface` (state `error`) | qBittorrent kept its old interface. Check *Options → Advanced → Network interface*. |
+| `Cannot create the lock file` | The data folder is not writable. `run` stops with exit status 1; fix the folder's permissions and start it again. |
 | `Password not found` | The service could not read the keyring (locked, or no session bus) and there is no password file. Run `setup --password-file`. |
 | `Aborted: no password was saved` | `setup` ran without a terminal and without a keyring. Run it again with `--password-file`. |
 | `rejected the username/password` | Wrong Web UI credentials. Run `setup` again. |
@@ -239,8 +248,9 @@ python3 protonportsync.py uninstall --purge    # also delete settings, saved pas
 | Port keeps reverting | Turn off *Random port* in qBittorrent's connection settings. |
 | Service not running after reboot | Make sure `systemctl --user is-enabled protonportsync` says enabled; headless boxes need `loginctl enable-linger`. |
 
-The service restarts itself after a failure (`Restart=on-failure`, 30 seconds apart). A clean exit does not
-restart it, which is what happens when another instance already holds the lock.
+The service restarts itself after a failure (`Restart=on-failure`, 30 seconds apart). When another instance
+already holds the lock, `run` exits with code 75 and systemd retries it every 30 seconds until the lock is free,
+so two copies never run side by side.
 
 ## Help wanted - what to report
 

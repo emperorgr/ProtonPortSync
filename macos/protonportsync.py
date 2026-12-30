@@ -57,7 +57,7 @@ try:
 except ImportError:  # pragma: no cover - not available on Windows
     fcntl = None
 
-__version__ = '0.2.1-beta.1'
+__version__ = '0.2.2-beta.1'
 
 LABEL = 'com.github.emperorgr.protonportsync'
 KEYCHAIN_SERVICE = 'ProtonPortSync'
@@ -93,12 +93,17 @@ PORT_CHECK_CLOSED_RETRY_SECONDS = 300
 PORT_CHECK_MIN_MINUTES = 5
 PORT_CHECK_DEFAULT_MINUTES = 30
 BUNDLE_LOG_LINES = 1000
+PASSWORD_RETRY_SECONDS = 60       # a failed Keychain lookup is not repeated sooner than this
+EX_TEMPFAIL = 75                  # exit status when another instance holds the lock (launchd retries)
 
 PLATFORM_LABEL = 'macOS'
 QBT_OPTIONS = 'Settings'
 TUNNEL_EXAMPLE = 'utunN'
 IFACE_LOOKUP_CMD = 'route -n get 10.2.0.1'
 EXTRA_LOG_NAMES = ('launchd.log',)
+# The only files `uninstall --purge` deletes from the support and log folders.
+PURGE_SUPPORT_FILES = ('config.json', 'status.json', 'protonportsync.py', 'ProtonPortSync.lock')
+PURGE_LOG_FILES = ('ProtonPortSync.log', 'ProtonPortSync.log.1') + EXTRA_LOG_NAMES
 
 OP_ADDRESS, OP_UDP, OP_TCP = 0, 1, 2   # RFC 6886
 
@@ -477,6 +482,9 @@ class State:
         self.qbt = None
         self.password = None           # read from the Keychain again only when the settings change
         self.password_key = None
+        self.password_failed_key = None       # settings identity of the last failed Keychain lookup
+        self.password_failed_until = 0.0
+        self.password_failed_message = ''
         self.last_port = None
         self.auth_failed_stamp = None
         self.ban_until = 0.0
@@ -512,8 +520,18 @@ def _current_password(cfg, state, config_path):
     name changes (or after a forced reconnect), not on every cycle."""
     key = (_config_stamp(config_path), cfg['username'])
     if state.password is None or state.password_key != key:
-        state.password = get_password(cfg)
+        if state.password_failed_key == key and time.time() < state.password_failed_until:
+            raise ConfigError(state.password_failed_message)
+        try:
+            state.password = get_password(cfg)
+        except ConfigError as exc:
+            # Each failed lookup starts a `security` process: do not repeat it on every cycle.
+            state.password_failed_key = key
+            state.password_failed_until = time.time() + PASSWORD_RETRY_SECONDS
+            state.password_failed_message = str(exc)
+            raise
         state.password_key = key
+        state.password_failed_key = None
     return state.password
 
 
@@ -542,6 +560,14 @@ def persist_last_applied(config_path, port):
         save_config(config_path, raw)
     except OSError:
         pass
+
+
+def _record_port_change(cfg, state, config_path, old_port, port):
+    """qBittorrent accepted a new listen_port: note the time, run the hook and persist last_applied_port."""
+    state.last_port_change = _iso(time.time())
+    run_hook(cfg, old_port, port)
+    cfg['last_applied_port'] = port
+    persist_last_applied(config_path, port)
 
 
 def sync_cycle(cfg, state, config_path):
@@ -620,8 +646,17 @@ def sync_cycle(cfg, state, config_path):
         after = prefs
         if changes:
             client.set_preferences(changes)
+            port_written = 'listen_port' in changes
             time.sleep(SETTLE_SECONDS)
-            after = client.preferences()
+            try:
+                after = client.preferences()
+            except QbtError:
+                if port_written:                  # the write was accepted; only the read-back failed
+                    _record_port_change(cfg, state, config_path, old_port, port)
+                raise
+            # Recorded before the interface check, so a rejected interface does not hide the port change.
+            if port_written and int(after.get('listen_port', 0)) == port:
+                _record_port_change(cfg, state, config_path, old_port, port)
         now_port = int(after.get('listen_port', 0))
         state.cycle['qbittorrent_port'] = now_port
         if now_port != port:
@@ -647,9 +682,6 @@ def sync_cycle(cfg, state, config_path):
         else:
             where = ' via %s' % iface if iface else ''
             log.log(OK_LEVEL, 'qBittorrent already listens on %d%s; nothing to do.', port, where)
-        if 'listen_port' in changes:
-            state.last_port_change = _iso(time.time())
-            run_hook(cfg, old_port, port)
         if cfg.get('last_applied_port') != port:
             cfg['last_applied_port'] = port
             persist_last_applied(config_path, port)
@@ -795,6 +827,14 @@ def check_port_reachable(cfg, port):
     return True if text == '1' else False if text == '0' else None
 
 
+def port_check_minutes(cfg):
+    """The configured interval between internet port checks (at least PORT_CHECK_MIN_MINUTES)."""
+    try:
+        return max(PORT_CHECK_MIN_MINUTES, int(cfg.get('port_check_minutes') or PORT_CHECK_DEFAULT_MINUTES))
+    except (TypeError, ValueError):
+        return PORT_CHECK_DEFAULT_MINUTES
+
+
 def port_check_if_due(cfg, state, now=None):
     """Optional internet check of the forwarded port. Warns only, never changes anything.
     Starts 2 minutes after a new port; "closed" is reported after two closed answers in a row;
@@ -816,11 +856,7 @@ def port_check_if_due(cfg, state, now=None):
         state.next_port_check = now + PORT_CHECK_FIRST_SECONDS
     if now < state.next_port_check:
         return
-    try:
-        minutes = max(PORT_CHECK_MIN_MINUTES, int(cfg.get('port_check_minutes') or PORT_CHECK_DEFAULT_MINUTES))
-    except (TypeError, ValueError):
-        minutes = PORT_CHECK_DEFAULT_MINUTES
-    state.next_port_check = now + minutes * 60
+    state.next_port_check = now + port_check_minutes(cfg) * 60
     result = check_port_reachable(cfg, port)
     state.port_checked_utc = _iso(now)
     if result is True:
@@ -985,9 +1021,9 @@ def _mask_ip(match):
     return match.group(0) if (ip.is_private or ip.is_loopback or ip.is_link_local) else 'x.x.x.x'
 
 
-_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s/?#'\"<>]+)")
+_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>]+)")     # the whole URL, path and query included
 _IPV6 = re.compile(r'(?<![0-9A-Za-z:])((?:[0-9A-Fa-f]{0,4}:){2,7}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9A-Fa-f]{0,4}))'
-                   r'(?:%[0-9A-Za-z_.-]+)?(?![0-9A-Za-z:]|\.\d)')
+                   r'(?:%[0-9A-Za-z_.-]{1,64})?(?![0-9A-Za-z:]|\.\d)')
 _LOOPBACK_V6 = ipaddress.IPv6Address('::1')
 
 
@@ -1000,17 +1036,22 @@ def _is_local_host(host):
         return False
 
 
-_URL_TRAILING = '.,;:)'     # punctuation that ends a sentence or a bracket, not a URL
+_URL_TRAILING = '.,;:)]'    # punctuation that ends a sentence or a bracket, not a URL
 
 
 def _mask_url(match):
-    """Keep scheme, port and (for a local host) the host; drop user name, password and any remote host.
-    Never raises: a URL that cannot be parsed is replaced as a whole."""
+    """Keep scheme, port and (for a local host) the host; drop user name, password, path, query and
+    fragment, and any remote host. Never raises: a URL that cannot be parsed is replaced as a whole."""
     scheme, token = match.group(1), match.group(2)
-    core = token.rstrip(_URL_TRAILING)           # 'http://127.0.0.1:8080.' -> the full stop is not the port
+    core = token
+    while core and core[-1] in _URL_TRAILING:    # 'http://127.0.0.1:8080.' -> the full stop is not the port
+        if core[-1] == ']' and '[' in core:      # keep the brackets of an IPv6 literal: http://[::1]
+            break
+        core = core[:-1]
     trail = token[len(core):]
+    authority = re.split(r'[/?#]', core)[0]
     try:
-        parts = urllib.parse.urlsplit(scheme + core)
+        parts = urllib.parse.urlsplit(scheme + authority)
         host, port = parts.hostname, parts.port
     except ValueError:
         return scheme + '(redacted)' + trail
@@ -1022,6 +1063,8 @@ def _mask_url(match):
 
 def _mask_ipv6(match):
     core = match.group(1)
+    if not any(core.split(':')):
+        return match.group(0)                    # a bare '::' (as in 'a :: b') has no address in it
     try:
         ip = ipaddress.IPv6Address(core)
     except ValueError:
@@ -1088,9 +1131,13 @@ def make_support_bundle(cfg, snap, config_path, out_dir):
         text = _tail(os.path.join(log_dir(), name))
         if text is not None:
             entries.append((name, mask_text(text)))
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name, text in entries:
-            zf.writestr(name, text)
+    # Created 0600 from the start: the bundle holds the masked settings and the log.
+    fd = os.open(zip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as raw:
+        os.fchmod(raw.fileno(), 0o600)            # also when a file of that name already existed
+        with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name, text in entries:
+                zf.writestr(name, text)
     return zip_path
 
 
@@ -1170,19 +1217,31 @@ def setup_logging(quiet):
 _lock_handle = None
 
 
+class LockError(Exception):
+    pass
+
+
 def acquire_lock():
-    """Single-instance lock. Released automatically when the process dies."""
+    """Single-instance lock, taken without waiting. Released automatically when the process dies.
+    Returns False when another process holds it. Repeated calls in one process succeed at once.
+    Raises LockError when the lock file cannot be created (for example an unwritable support folder)."""
     global _lock_handle
-    if fcntl is None:
+    if fcntl is None or _lock_handle is not None:
         return True
-    os.makedirs(support_dir(), exist_ok=True)
-    _lock_handle = open(os.path.join(support_dir(), 'ProtonPortSync.lock'), 'w')
+    path = os.path.join(support_dir(), 'ProtonPortSync.lock')
     try:
-        fcntl.flock(_lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.makedirs(support_dir(), exist_ok=True)
+        # O_RDWR|O_CREAT without O_TRUNC: open(..., 'w') would empty the file while another process holds it.
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise LockError('Cannot create the lock file %s: %s' % (path, exc.strerror or exc))
+    handle = os.fdopen(fd, 'r+')
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        _lock_handle.close()
-        _lock_handle = None
+        handle.close()
         return False
+    _lock_handle = handle
     return True
 
 
@@ -1203,10 +1262,22 @@ def cmd_once(args):
     except ConfigError as exc:
         print(exc)
         return 1
-    owned = acquire_lock()
-    if not owned:
-        # The service is running. The one-off sync still goes ahead; both writers use atomic writes.
-        log.info('The background service is running; doing a one-off sync alongside it.')
+    if not getattr(args, 'after_setup', False):
+        # A password that qBittorrent rejected is not tried again until the settings change (five bad
+        # logins ban the IP). setup sets after_setup: it has just saved the password it is testing.
+        recorded, message = auth_failure_recorded(args.config)
+        if recorded:
+            log.error('%s Not retrying until the configuration changes - run "setup" again.', message)
+            return 1
+    try:
+        owned = acquire_lock()
+    except LockError as exc:
+        log.warning('%s; continuing without the single-instance lock.', exc)
+        owned = False
+    else:
+        if not owned:
+            # The service is running. The one-off sync still goes ahead; both writers use atomic writes.
+            log.info('The background service is running; doing a one-off sync alongside it.')
     log.info('Running single sync cycle (version %s).', __version__)
     state = State()
     try:
@@ -1229,9 +1300,17 @@ def _interval(args, cfg):
 
 def cmd_run(args):
     setup_logging(quiet=not sys.stdout.isatty())
-    if not acquire_lock():
-        log.warning('Another instance is already running. Exiting.')
-        return 0
+    try:
+        locked = acquire_lock()
+    except LockError as exc:
+        log.error('%s', exc)
+        print(exc, file=sys.stderr)
+        return 1
+    if not locked:
+        # Exit 75 (EX_TEMPFAIL), not 0: launchd restarts a service that exits non-zero, after ThrottleInterval.
+        log.error('ProtonPortSync is already running in the background (the service holds the lock), so this '
+                  'run was not started. Exiting with code %d; the running service is not affected.', EX_TEMPFAIL)
+        return EX_TEMPFAIL
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
@@ -1369,6 +1448,7 @@ def cmd_install(args):
     with open(path, 'wb') as fh:
         plistlib.dump(build_plist(python, dest, args.config if custom_config else None,
                                   install_environment()), fh)
+    release_lock()                  # the service started below must be able to take the lock
     run_command(['/bin/launchctl', 'bootout', '%s/%s' % (_domain(), LABEL)])   # stop an old copy, ignore errors
     rc, _ = run_command(['/bin/launchctl', 'bootstrap', _domain(), path])
     if rc != 0:
@@ -1399,8 +1479,12 @@ def cmd_uninstall(args):
             username = _raw_username(args.config) if damaged else DEFAULTS['username']
         if is_macos() and username:
             delete_password(username)
-        shutil.rmtree(support_dir(), ignore_errors=True)     # config.json and status.json inside it go too
-        shutil.rmtree(log_dir(), ignore_errors=True)
+        custom = os.path.abspath(args.config)
+        plan = [(support_dir(), PURGE_SUPPORT_FILES), (log_dir(), PURGE_LOG_FILES)]
+        app_dirs = [os.path.realpath(d) for d in (support_dir(), log_dir())]
+        if os.path.realpath(os.path.dirname(custom)) in app_dirs:
+            plan.append((os.path.dirname(custom), (os.path.basename(custom), os.path.basename(status_path(custom)))))
+        _purge_files(plan)
         print('Removed the service, settings and logs.')
         if damaged and is_macos():
             if username:
@@ -1411,18 +1495,43 @@ def cmd_uninstall(args):
                       'from Keychain Access by hand.' % KEYCHAIN_SERVICE)
         elif is_macos():
             print('Keychain entry removed.')
-        for path in (os.path.abspath(args.config), status_path(args.config)):
-            if os.path.exists(path) and not _inside(path, support_dir()):
-                print('Note: %s is outside %s and was not deleted. Remove it yourself if you no longer need it.'
-                      % (path, support_dir()))
+        for path in (custom, status_path(custom)):
+            if os.path.exists(path):
+                print('Note: %s was not deleted (it is outside the ProtonPortSync folders). '
+                      'Remove it yourself if you no longer need it.' % path)
     else:
         print('Removed the service. Settings and logs were kept (use --purge to delete them too).')
     return 0
 
 
-def _inside(path, folder):
-    path, folder = os.path.realpath(path), os.path.realpath(folder)
-    return os.path.commonpath([path, folder]) == folder
+def _purge_files(plan):
+    """Delete only the known files in each folder, then remove each folder that is left empty.
+    A folder must be absolute and must not be / or the home folder; anything else is skipped with a note."""
+    home = os.path.realpath(os.path.expanduser('~'))
+    folders = []
+    for folder, names in plan:
+        if not folder or not os.path.isabs(folder):
+            print('Skipped %s: the folder path is not absolute.' % folder)
+            continue
+        real = os.path.realpath(folder)
+        if real in (os.path.sep, home):
+            print('Skipped %s: it is not a ProtonPortSync folder.' % real)
+            continue
+        if not os.path.isdir(real):
+            continue
+        for name in names:
+            try:
+                os.remove(os.path.join(real, name))
+            except OSError:
+                pass
+        if real not in folders:
+            folders.append(real)
+    for real in folders:
+        try:
+            os.rmdir(real)
+        except OSError:
+            if os.path.isdir(real):
+                print('Kept %s (it still holds other files).' % real)
 
 
 def _raw_username(path):
@@ -1484,7 +1593,8 @@ def cmd_setup(args):
         cfg['port_check'] = True
     elif interactive and not args.url:
         print('\n== Port check (optional)')
-        print('Every 30 minutes ProtonPortSync can ask a public web service (portcheck.transmissionbt.com)')
+        print('Every %d minutes ProtonPortSync can ask a public web service (portcheck.transmissionbt.com)'
+              % port_check_minutes(cfg))
         print('whether your forwarded port is really open, and warn you in the log if not. That service')
         print('sees your VPN IP address and port number. It stays off unless you say yes.')
         cfg['port_check'] = _yes('Enable the internet port check?', bool(cfg.get('port_check')))
@@ -1516,6 +1626,7 @@ def cmd_setup(args):
     print('Saved to %s' % args.config)
 
     print('\n== First sync')
+    args.after_setup = True       # a password was just saved: try it even if an earlier one was rejected
     previous = os.environ.get('PROTONPORTSYNC_PASSWORD')
     os.environ['PROTONPORTSYNC_PASSWORD'] = password
     try:
@@ -1525,6 +1636,7 @@ def cmd_setup(args):
             os.environ.pop('PROTONPORTSYNC_PASSWORD', None)
         else:
             os.environ['PROTONPORTSYNC_PASSWORD'] = previous
+    release_lock()                # the service may be started next: this process must not hold the lock
 
     want_install = args.install or (interactive and not args.no_install and
                                     _yes('\nStart automatically at login?', True))
@@ -1548,22 +1660,38 @@ def cmd_print_plist(args):
     return 0
 
 
+class _ConfigAction(argparse.Action):
+    """--config. Records in `flag` that it was given (before or after the subcommand), so main() can
+    warn when the two differ. The value itself is stored in `dest` as usual."""
+
+    def __init__(self, option_strings, dest, flag, **kwargs):
+        self.flag = flag
+        super().__init__(option_strings, dest, **kwargs)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, self.flag, values)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog='protonportsync.py',
                                      description='Keep qBittorrent in sync with ProtonVPN port forwarding.')
-    parser.add_argument('--config', default=default_config_path(), help='path to config.json')
+    parser.add_argument('--config', action=_ConfigAction, flag='_top_config', default=default_config_path(),
+                        help='path to config.json')
     sub = parser.add_subparsers(dest='command')
 
     def add(name, **kwargs):
         # --config is also accepted after the subcommand; SUPPRESS keeps the top-level value when it is not given.
         subparser = sub.add_parser(name, **kwargs)
-        subparser.add_argument('--config', default=argparse.SUPPRESS, help='path to config.json')
+        subparser.add_argument('--config', action=_ConfigAction, flag='_sub_config', default=argparse.SUPPRESS,
+                               help='path to config.json')
         return subparser
 
     add('status', help='show current state').set_defaults(func=cmd_status)
     add('once', help='run one sync cycle').set_defaults(func=cmd_once)
     run = add('run', help='run in the foreground')
-    run.add_argument('--interval', type=int, default=0, help='poll interval in seconds (default 20)')
+    run.add_argument('--interval', type=int, default=0,
+                     help='poll interval in seconds (default: interval_seconds from config (20))')
     run.set_defaults(func=cmd_run)
     add('install', help='install/update the LaunchAgent').set_defaults(func=cmd_install)
     un = add('uninstall', help='remove the LaunchAgent')
@@ -1589,6 +1717,10 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    top, sub = vars(args).pop('_top_config', None), vars(args).pop('_sub_config', None)
+    if top is not None and sub is not None and os.path.abspath(top) != os.path.abspath(sub):
+        print('Warning: --config is given before and after the command with different values (%s and %s). '
+              'Using %s.' % (top, sub, sub), file=sys.stderr)
     if not getattr(args, 'func', None):
         parser.print_help()
         return 0

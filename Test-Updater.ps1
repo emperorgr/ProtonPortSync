@@ -7,7 +7,8 @@
 
 .PARAMETER Live
     Additionally query the real GitHub repository (feed, API and archive download),
-    validating the newest real release WITHOUT installing it.
+    validating the newest real release WITHOUT installing it. If GITHUB_TOKEN is set
+    (CI), the REST and feed calls send it as an Authorization header.
 #>
 [CmdletBinding()]
 param([switch]$Live)
@@ -86,6 +87,23 @@ function New-FakeRelease {
 function Get-DirHash { param([string]$Dir)
     (Get-ChildItem -LiteralPath $Dir -File | Sort-Object Name | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName).Hash }) -join ',' }
 
+function New-TestBackup {
+    <# A stand-in backup folder; -Complete adds the marker that makes it usable. #>
+    param([string]$Path, [switch]$Complete)
+    New-Item -ItemType Directory -Path $Path -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $Path 'ProtonPortSync.ps1') -Value '# backup stub' -Encoding ASCII
+    if ($Complete) { Set-Content -LiteralPath (Join-Path $Path '.complete') -Value '0.0.0' -Encoding ASCII }
+}
+
+function Set-TestState {
+    <# Writes update-state.json with the given fields (others take their defaults). #>
+    param([hashtable]$Fields = @{})
+    $s = [ordered]@{ LastCheckUtc = ''; SkipVersions = @(); PendingFrom = ''; PendingTo = ''; PendingAttempts = 0
+                     PendingBackup = ''; PendingSince = ''; RestoreFailed = $false }
+    foreach ($k in $Fields.Keys) { $s[$k] = $Fields[$k] }
+    Save-UpdateState ([pscustomobject]$s)
+}
+
 $script:FeedTags = @()
 function Get-FeedText {
     $entries = foreach ($t in $script:FeedTags) {
@@ -96,12 +114,22 @@ function Get-FeedText {
     '<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><id>x</id><title>Releases</title>' + ($entries -join '') + '</feed>'
 }
 
-# Replace the two network primitives with fakes (the real ones are exercised with -Live).
+# Replace the network primitives with fakes (the real ones are exercised with -Live).
 if (-not $Live) {
     $script:FeedFails = $false
+    $script:TagCalls = @()          # tags whose releases/tags/<tag> record was requested
+    $script:PrereleaseTags = @()    # tags the fake GitHub reports as pre-releases
+    $script:TagFails = $false       # make the releases/tags/<tag> call fail
     function Get-UpdateWebText {
         param([string]$Uri)
         if ($Uri -like '*releases.atom') { if ($script:FeedFails) { throw 'feed unavailable' }; return (Get-FeedText) }
+        if ($Uri -like '*/releases/tags/*') {
+            $tag = ($Uri -split '/')[-1]
+            $script:TagCalls += $tag
+            if ($script:TagFails) { throw 'API rate limit reached' }
+            $pre = if ($script:PrereleaseTags -contains $tag) { 'true' } else { 'false' }
+            return ('{"tag_name":"' + $tag + '","draft":false,"prerelease":' + $pre + '}')
+        }
         if ($Uri -like '*/releases?per_page=*') {
             return '[{"tag_name":"v99.0.0","draft":true,"prerelease":false},{"tag_name":"v50.0.0","draft":false,"prerelease":true},' +
                    '{"tag_name":"macos-v0.1.0-beta.1","draft":false,"prerelease":true},{"tag_name":"v9.10.0","draft":false,"prerelease":false},' +
@@ -140,6 +168,21 @@ try {
         $script:FeedTags = @('macos-v0.1.0-beta.1')
         Assert-That ((Get-LatestRelease).Tag -eq 'v9.10.0') 'feed without a usable tag falls back to the API'
 
+        Write-Host 'Feed result is confirmed through releases/tags/<tag>'
+        $script:FeedTags = @('v1.1.1', 'v9.9.9')
+        $script:PrereleaseTags = @('v9.9.9')
+        $latest = Get-LatestRelease
+        Assert-That ($latest.Tag -eq 'v9.10.0') 'the feed picks v9.9.9, but GitHub marks it a pre-release, so the API list is used'
+        $script:PrereleaseTags = @()
+        $script:FeedTags = @('v9.9.0')
+        $script:TagCalls = @()
+        $script:TagFails = $true
+        $latest = Get-LatestRelease
+        Assert-That ($latest.Tag -eq 'v9.9.0') 'a failed tag check keeps the feed result (the API would have given v9.10.0)'
+        $script:TagFails = $false
+        $latest = Get-LatestRelease
+        Assert-That (($latest.Tag -eq 'v9.9.0') -and (@($script:TagCalls) -contains 'v9.9.0')) 'a stable feed result is confirmed by a releases/tags/<tag> request'
+
         Write-Host 'Check only / up to date'
         $script:FeedTags = @('v1.1.1', 'v9.10.0')
         New-FakeRelease -Tag 'v9.10.0' -VersionInside '9.10.0'
@@ -159,6 +202,8 @@ try {
         Assert-That (-not (Get-ChildItem -LiteralPath $script:InstallDir -Filter '*.new')) 'no .new leftovers'
         $state = Get-UpdateState
         Assert-That ($state.PendingTo -eq '9.10.0' -and $state.PendingFrom -eq '1.0.0') 'pending marker written'
+        $since = Get-PendingSince -State $state
+        Assert-That (($null -ne $since) -and ([Math]::Abs(([datetime]::UtcNow - $since).TotalMinutes) -lt 5)) 'the marker records when the update was installed (PendingSince)'
         Assert-That (Test-Path (Join-Path $state.PendingBackup 'ProtonPortSync.ps1')) 'backup of the old files exists'
         $backupMain = [IO.File]::ReadAllText((Join-Path $state.PendingBackup 'ProtonPortSync.ps1'))
         Assert-That ($backupMain -notmatch "Version = '9\.10\.0'") 'backup holds the OLD version'
@@ -296,21 +341,198 @@ try {
         Assert-That ((Get-NextUpdateCheck -Config $cfg) -le (Get-Date).AddMinutes(3)) 'a last check far in the future does not postpone checks'
         Remove-Item -LiteralPath (Join-Path $script:UpdateStateDir 'update-state.json') -Force
 
+        Write-Host 'Next check time (clamped to one interval)'
+        $now0 = Get-Date
+        $cfg6 = [pscustomobject]@{ UpdateCheckHours = 6 }
+        Set-TestState @{ LastCheckUtc = [datetime]::UtcNow.AddHours(-1).ToString('o') }
+        $n1 = Get-NextUpdateCheck -Config $cfg6
+        Assert-That ([Math]::Abs(($n1 - $now0.AddHours(5)).TotalMinutes) -lt 1) 'last check one hour ago -> next check in five hours (last + interval)'
+        Set-TestState @{ LastCheckUtc = [datetime]::UtcNow.AddHours(2).ToString('o') }
+        $n2 = Get-NextUpdateCheck -Config $cfg6
+        Assert-That ([Math]::Abs(($n2 - $now0.AddHours(6)).TotalMinutes) -lt 1) 'last check up to one interval ahead -> capped at now + interval'
+        Set-TestState @{ LastCheckUtc = [datetime]::UtcNow.AddDays(30).ToString('o') }
+        $n3 = Get-NextUpdateCheck -Config $cfg6
+        Assert-That ([Math]::Abs(($n3 - $now0.AddMinutes(2)).TotalMinutes) -lt 1) 'last check far ahead -> due now (two-minute settle time)'
+        Remove-Item -LiteralPath (Join-Path $script:UpdateStateDir 'update-state.json') -Force
+
+        Write-Host 'State file edge cases'
+        $utf8 = New-Object Text.UTF8Encoding $false
+        $statePath = Join-Path $script:UpdateStateDir 'update-state.json'
+        [IO.File]::WriteAllText($statePath, '   ' + "`r`n", $utf8)
+        $s = Get-UpdateState
+        Assert-That (($s.LastCheckUtc -eq '') -and ($s.PendingTo -eq '') -and (-not $script:UpdateStateUnreadable)) 'a whitespace-only state file means defaults'
+        [IO.File]::WriteAllText($statePath, '', $utf8)
+        $s = Get-UpdateState
+        Assert-That (($s.LastCheckUtc -eq '') -and (-not $script:UpdateStateUnreadable)) 'an empty state file means defaults'
+        [IO.File]::WriteAllText($statePath, '{ bad json', $utf8)
+        $next = Get-NextUpdateCheck -Config $cfg6
+        Assert-That (($next -ge (Get-Date).AddMinutes(59)) -and ($next -le (Get-Date).AddMinutes(61))) 'an unreadable state file: the next check is one hour later, not two minutes'
+        Remove-Item -LiteralPath $statePath -Force
+
+        Write-Host 'Pending marker age'
+        $script:Version = '1.0.0'
+        $script:FeedTags = @('v9.22.0')
+        New-FakeRelease -Tag 'v9.22.0' -VersionInside '9.22.0'
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.21.5'; PendingAttempts = 1; PendingSince = [datetime]::UtcNow.AddMinutes(-30).ToString('o') }
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That ($r.Result -eq 'pending') 'a marker started 30 minutes ago still blocks a newer release'
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.21.5'; PendingAttempts = 1; PendingSince = [datetime]::UtcNow.AddHours(-25).ToString('o') }
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That ($r.Result -eq 'updated') 'a marker older than 24 hours no longer blocks the update'
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.21.6'; PendingAttempts = 1; PendingSince = '' }
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That (($r.Result -eq 'pending') -and -not [string]::IsNullOrEmpty((Get-UpdateState).PendingSince)) 'a marker from an older version gets a start time now and blocks'
+
+        Write-Host 'Backups: temp folder, completion marker, pruning'
+        $backupRoot = Join-Path $script:UpdateStateDir 'backup'
+        Remove-Item -LiteralPath $backupRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Set-TestState
+        $script:Version = '5.5.5'
+        $dest = Backup-CurrentInstall
+        Assert-That ((Test-BackupComplete -BackupDir $dest) -and ((Get-Content -LiteralPath (Join-Path $dest '.complete') -Raw).Trim() -eq '5.5.5')) 'backup goes to a .tmp folder, gets the .complete marker, then is renamed to the version'
+        Assert-That (-not (Test-Path -LiteralPath (Join-Path $backupRoot '5.5.5.tmp'))) 'no .tmp folder is left behind'
+        New-TestBackup -Path (Join-Path $backupRoot '5.6.0')
+        $script:Version = '5.6.0'
+        $redo = Backup-CurrentInstall
+        Assert-That ((Test-BackupComplete -BackupDir $redo) -and -not ((Get-Content -LiteralPath (Join-Path $redo 'ProtonPortSync.ps1') -Raw) -match 'backup stub')) 'an incomplete backup of the same version is rebuilt from the running files'
+
+        # Pruning keeps the three newest folders, plus the new one and the one the pending marker names
+        Remove-Item -LiteralPath $backupRoot -Recurse -Force
+        $oldest = Join-Path $backupRoot '1.0.0'
+        New-TestBackup -Path $oldest -Complete
+        (Get-Item -LiteralPath $oldest).LastWriteTime = (Get-Date).AddDays(-30)
+        foreach ($n in 1..4) {
+            $p = Join-Path $backupRoot "2.0.$n"
+            New-TestBackup -Path $p -Complete
+            (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddDays(-$n)
+        }
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '5.7.0'; PendingAttempts = 1; PendingBackup = $oldest; PendingSince = [datetime]::UtcNow.ToString('o') }
+        $script:Version = '5.7.0'
+        $newDest = Backup-CurrentInstall
+        $left = @(Get-ChildItem -LiteralPath $backupRoot -Directory | ForEach-Object { $_.Name } | Sort-Object)
+        Assert-That ((Test-Path -LiteralPath $newDest) -and (Test-Path -LiteralPath $oldest)) 'pruning never removes the new backup or the one the pending marker points to'
+        Assert-That (($left -join ',') -eq '1.0.0,2.0.1,2.0.2,5.7.0') "older backups are pruned, keeping the three newest ($($left -join ', '))"
+
+        Write-Host 'Install refuses an incomplete backup'
+        Set-TestState
+        $script:Version = '1.0.0'
+        New-FakeRelease -Tag 'v9.21.0' -VersionInside '9.21.0'
+        $script:FeedTags = @('v9.21.0')
+        $brokenBackup = Join-Path $tmp 'broken-backup'
+        New-TestBackup -Path $brokenBackup
+        function Backup-CurrentInstall { return $brokenBackup }
+        $before = Get-DirHash $script:InstallDir
+        $r = Invoke-AutoUpdate -Config $null
+        Remove-Item Function:\Backup-CurrentInstall
+        . (Join-Path $repoRoot 'ProtonPortSync.Updater.ps1')
+        Assert-That (($r.Result -eq 'error') -and ($r.Message -match 'backup of the current version is incomplete')) 'an incomplete backup stops the install'
+        Assert-That ((Get-UpdateState).PendingTo -eq '') 'no pending marker is written when the backup is incomplete'
+        Assert-That ((Get-DirHash $script:InstallDir) -eq $before) 'install folder untouched when the backup is incomplete'
+
+        Write-Host 'Launcher and service start'
+        $savedSystemRoot = $env:SystemRoot
+        $env:SystemRoot = $tmp
+        try {
+            $vbsPath = Join-Path $script:InstallDir 'ProtonPortSync.vbs'
+            Set-Content -LiteralPath $vbsPath -Value 'Set sh = CreateObject("WScript.Shell")' -Encoding ASCII
+            Update-LauncherIfOld
+            $vb = [IO.File]::ReadAllBytes($vbsPath)
+            Assert-That (($vb[0] -eq 0xFF) -and ($vb[1] -eq 0xFE)) 'an ASCII launcher from an older Setup is rewritten as UTF-16 with a byte-order mark (FF FE)'
+            $vbText = [IO.File]::ReadAllText($vbsPath, [Text.Encoding]::Unicode)
+            Assert-That (($vbText -match 'WScript\.Shell') -and ($vbText -match 'ProtonPortSync\.ps1')) 'the regenerated launcher runs ProtonPortSync.ps1 hidden'
+            $h1 = (Get-FileHash -LiteralPath $vbsPath).Hash
+            Update-LauncherIfOld
+            Assert-That ((Get-FileHash -LiteralPath $vbsPath).Hash -eq $h1) 'a launcher already in UTF-16 is left alone'
+
+            $script:Launched = @()
+            function Start-Process { [CmdletBinding()] param([string]$FilePath, $ArgumentList, [string]$WorkingDirectory, [string]$WindowStyle)
+                $script:Launched += [pscustomobject]@{ File = $FilePath; Args = @($ArgumentList) } }
+            [void](Start-ServiceRelaunch)
+            Assert-That (($script:Launched[0].File -eq (Join-Path $tmp 'System32\wscript.exe')) -and ($script:Launched[0].Args[0] -match 'ProtonPortSync\.vbs')) 'with a launcher, the service starts through wscript.exe at its full path'
+            Remove-Item -LiteralPath $vbsPath -Force
+            [void](Start-ServiceRelaunch)
+            Assert-That (($script:Launched[1].File -eq (Join-Path $tmp 'System32\WindowsPowerShell\v1.0\powershell.exe')) -and (@($script:Launched[1].Args) -contains '-File')) 'without a launcher, the service starts through powershell.exe at its full path'
+            Remove-Item Function:\Start-Process
+        }
+        finally { $env:SystemRoot = $savedSystemRoot }
+
+        Write-Host 'Restore failure keeps the marker'
+        $script:Version = '9.30.0'
+        $restoreBackup = Join-Path $tmp 'restore-backup'
+        New-TestBackup -Path $restoreBackup -Complete
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.30.0'; PendingAttempts = 4; PendingBackup = $restoreBackup; PendingSince = [datetime]::UtcNow.ToString('o') }
+        function Restore-UpdateBackup { param([string]$BackupDir) throw 'the disk is full' }
+        $script:StartAttemptRegistered = $true   # this process has already counted its start
+        $res = Resolve-PendingUpdate
+        Remove-Item Function:\Restore-UpdateBackup
+        . (Join-Path $repoRoot 'ProtonPortSync.Updater.ps1')
+        $st = Get-UpdateState
+        Assert-That (($res -eq 'none') -and ($st.PendingTo -eq '9.30.0') -and ($st.PendingBackup -eq $restoreBackup) -and $st.RestoreFailed) 'a failed restore keeps PendingTo and PendingBackup and sets RestoreFailed'
+        Assert-That (-not (Reset-UpdateStartAttempts)) 'while a restore is outstanding the start count is not reset'
+        $script:StartAttemptRegistered = $true
+        $res2 = Resolve-PendingUpdate
+        $st2 = Get-UpdateState
+        Assert-That (($res2 -eq 'rollback') -and ($st2.PendingTo -eq '') -and (-not $st2.RestoreFailed)) 'the next start retries the restore and rolls back'
+
+        Write-Host 'Probation counters'
+        $script:Version = '9.40.0'
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.40.0'; PendingAttempts = 3; PendingSince = [datetime]::UtcNow.ToString('o') }
+        Assert-That (Reset-UpdateStartAttempts) 'the engine can reset the start count of the version on probation'
+        Assert-That ([int](Get-UpdateState).PendingAttempts -eq 1) 'the start count goes back to 1'
+        $script:Version = '9.41.0'
+        Assert-That (-not (Reset-UpdateStartAttempts)) 'a reset is refused when a different version is running'
+        $script:Version = '9.40.0'
+        Set-TestState @{ PendingFrom = '1.0.0'; PendingTo = '9.40.0'; PendingAttempts = 3; RestoreFailed = $true }
+        Assert-That (-not (Reset-UpdateStartAttempts)) 'a reset is refused while a restore is outstanding'
+        Set-TestState
+
+        Write-Host 'Engine probation rules (checked in the engine source)'
+        $engineText = [IO.File]::ReadAllText((Join-Path $repoRoot 'ProtonPortSync.ps1'))
+        Assert-That ($engineText -match 'if \(\$script:Cycle\.State -eq ''in_sync''\) \{ \$script:SuccessfulCycles\+\+ \}') 'only cycles that ended in_sync count as successful'
+        Assert-That ($engineText -match 'if \(\$script:Cycle\.State -ne ''error''\) \{ \$script:HealthyCycles\+\+ \}') 'only cycles without an error count as healthy'
+        Assert-That ($engineText -match 'Reset-UpdateStartAttempts') 'the engine resets the start count after 10 minutes without an unhandled error'
+
         Write-Host 'Restart after a manual update'
+        # Command lines use this test's real install folder. Only the background copy of THIS folder may be stopped.
+        $ip = $script:InstallDir
         function Get-CimInstance { param($ClassName, $Filter) @(
-            [pscustomobject]@{ ProcessId = 4101; CommandLine = 'powershell.exe -NoProfile -File C:\PPS\ProtonPortSync.ps1' },
-            [pscustomobject]@{ ProcessId = 4102; CommandLine = 'powershell.exe -File C:\PPS\ProtonPortSync.ps1 -SupportBundle' },
-            [pscustomobject]@{ ProcessId = 4103; CommandLine = 'powershell.exe -File C:\PPS\ProtonPortSync.ps1 -Update' },
-            [pscustomobject]@{ ProcessId = 4104; CommandLine = 'powershell.exe -File C:\PPS\Uninstall-ProtonPortSync.ps1' }) }
+            [pscustomobject]@{ ProcessId = 4101; CommandLine = "powershell.exe -NoProfile -File `"$ip\ProtonPortSync.ps1`"" },
+            [pscustomobject]@{ ProcessId = 4102; CommandLine = "powershell.exe -File `"$ip\ProtonPortSync.ps1`" -SupportBundle" },
+            [pscustomobject]@{ ProcessId = 4103; CommandLine = "powershell.exe -File `"$ip\ProtonPortSync.ps1`" -Update" },
+            [pscustomobject]@{ ProcessId = 4104; CommandLine = "powershell.exe -File `"$ip\Uninstall-ProtonPortSync.ps1`"" },
+            [pscustomobject]@{ ProcessId = 4105; CommandLine = "powershell.exe -File `"$ip-copy\ProtonPortSync.ps1`"" },
+            [pscustomobject]@{ ProcessId = 4106; CommandLine = "powershell.exe -File `"$ip-old\ProtonPortSync.ps1`"" }) }
         function Stop-Process { [CmdletBinding()] param([int]$Id, [switch]$Force) $script:StoppedIds += $Id }
-        function Start-ServiceRelaunch { return $true }
+        function Start-Process { [CmdletBinding()] param([string]$FilePath, $ArgumentList, [string]$WorkingDirectory, [string]$WindowStyle)
+            $script:Launched += [pscustomobject]@{ File = $FilePath; Args = @($ArgumentList) } }
         $script:StoppedIds = @()
-        $restarted = Restart-RunningService
-        Assert-That (($restarted -eq 1) -and (@($script:StoppedIds).Count -eq 1) -and ($script:StoppedIds[0] -eq 4101)) 'manual update stops only the background service (not -SupportBundle, -Update or the uninstaller)'
-        Remove-Item Function:\Get-CimInstance, Function:\Stop-Process, Function:\Start-ServiceRelaunch -ErrorAction SilentlyContinue
+        $script:Launched = @()
+        $savedSystemRoot = $env:SystemRoot
+        $env:SystemRoot = $tmp
+        try {
+            $restarted = Restart-RunningService
+        }
+        finally { $env:SystemRoot = $savedSystemRoot }
+        Assert-That (($restarted -eq 1) -and (@($script:StoppedIds).Count -eq 1) -and ($script:StoppedIds[0] -eq 4101)) 'manual update stops only the background service (not -SupportBundle, -Update, the uninstaller or other copies)'
+        Assert-That (-not ($script:StoppedIds -contains 4105) -and -not ($script:StoppedIds -contains 4106)) 'a copy in a similarly named folder (install-copy, install-old) is not stopped'
+        Assert-That (@($script:Launched).Count -eq 1) 'the background service is started again once'
+        Remove-Item Function:\Get-CimInstance, Function:\Stop-Process, Function:\Start-Process -ErrorAction SilentlyContinue
     }
     else {
         Write-Host 'LIVE: real GitHub'
+        # The Updater's own calls send no credentials. In CI, GITHUB_TOKEN is set and the REST and
+        # feed calls send it (higher rate limit). The token is never printed.
+        function Get-UpdateWebText {
+            param([string]$Uri)
+            Initialize-UpdateTls
+            $headers = @{ 'User-Agent' = "ProtonPortSync/$script:Version" }
+            if ($env:GITHUB_TOKEN -and (($Uri -like "$script:UpdateApiBase/*") -or ($Uri -like '*releases.atom'))) {
+                $headers['Authorization'] = "Bearer $env:GITHUB_TOKEN"
+            }
+            $resp = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec 20 -Headers $headers
+            if ($resp.Content -is [byte[]]) { return [Text.Encoding]::UTF8.GetString($resp.Content) }
+            return [string]$resp.Content
+        }
         $script:Version = '0.0.1'
         $latest = Get-LatestRelease
         Assert-That ($null -ne $latest) 'a release is found on GitHub'

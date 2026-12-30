@@ -14,8 +14,9 @@
         archive; paths inside the zip are never used (no zip-slip).
       * Every downloaded .ps1 must parse, and the version inside the downloaded
         ProtonPortSync.ps1 must equal the release tag, BEFORE anything is replaced.
-      * The current files are backed up first; if the new version cannot start
-        three times in a row it is rolled back automatically and skipped.
+      * The current files are backed up first (into a folder marked '.complete' once
+        all files are copied). If the new version is not confirmed after 3 unconfirmed
+        starts, the fourth start rolls it back automatically and skips it.
       * A git checkout is never touched (update it with "git pull").
       * Settings, Keychain/DPAPI password and logs live outside the install
         folder and are never modified.
@@ -59,18 +60,28 @@ function Get-UpdateState {
         PendingTo       = ''
         PendingAttempts = 0
         PendingBackup   = ''
+        PendingSince    = ''       # UTC ISO time the pending marker was written
+        RestoreFailed   = $false   # a rollback was due but its restore did not complete
     }
     if (Test-Path -LiteralPath $path) {
         try {
             # UTF-8 read: a BOM is accepted, and no BOM is written any more.
-            $raw = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
-            if ($null -eq $raw) { throw 'the state file is empty' }
-            foreach ($p in $state.PSObject.Properties) {
-                if ($null -ne $raw.PSObject.Properties[$p.Name]) { $state.($p.Name) = $raw.($p.Name) }
+            $text = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8)
+            # An empty or whitespace-only file is simply defaults, not damage.
+            if (-not [string]::IsNullOrWhiteSpace($text)) {
+                $raw = $text | ConvertFrom-Json
+                if ($null -eq $raw) { throw 'the state file holds no JSON value' }
+                foreach ($p in $state.PSObject.Properties) {
+                    if ($null -ne $raw.PSObject.Properties[$p.Name]) { $state.($p.Name) = $raw.($p.Name) }
+                }
             }
         } catch {
             # The file exists but cannot be read: use defaults for this run and never overwrite it.
             $script:UpdateStateUnreadable = $true
+            if (-not $script:UpdateStateUnreadableLogged) {
+                $script:UpdateStateUnreadableLogged = $true
+                Write-Log "update-state.json cannot be read ($($_.Exception.Message)); update checks back off for an hour and no update is installed until the file is fixed or deleted." 'WARN'
+            }
         }
     }
     $state.SkipVersions = @($state.SkipVersions | Where-Object { $_ })
@@ -181,6 +192,15 @@ function Get-LatestRelease {
     try {
         $best = Select-LatestFromFeed -FeedText (Get-UpdateWebText -Uri "$script:UpdateWebBase/$script:UpdateRepo/releases.atom")
     } catch { $feedError = $_.Exception.Message }
+    if ($best) {
+        # The Atom feed also lists pre-releases, so confirm the chosen tag with the REST API.
+        # A draft or pre-release is dropped (the API listing below skips those). If this check
+        # itself fails (rate limit, network), the feed result stands.
+        try {
+            $tagInfo = (Get-UpdateWebText -Uri "$script:UpdateApiBase/repos/$script:UpdateRepo/releases/tags/$($best.Tag)") | ConvertFrom-Json
+            if ($tagInfo -and ($tagInfo.draft -or $tagInfo.prerelease)) { $best = $null }
+        } catch { }
+    }
     if (-not $best) {
         try {
             $best = Select-LatestFromApi -Json (Get-UpdateWebText -Uri "$script:UpdateApiBase/repos/$script:UpdateRepo/releases?per_page=30")
@@ -281,26 +301,73 @@ function Test-StagedUpdate {
     return $null
 }
 
+function Test-BackupComplete {
+    <# A backup is complete only when its last-written marker exists. #>
+    param([string]$BackupDir)
+    if (-not $BackupDir) { return $false }
+    return ((Test-Path -LiteralPath (Join-Path $BackupDir '.complete')) -and
+            (Test-Path -LiteralPath (Join-Path $BackupDir 'ProtonPortSync.ps1')))
+}
+
+function Remove-OldBackups {
+    <# Keeps the three newest backup folders, but never the ones named in -Protect
+       (the folder just written and the one the pending marker points to). #>
+    param([string]$Root, [string[]]$Protect)
+    $keep = @($Protect | Where-Object { $_ } | ForEach-Object { [IO.Path]::GetFullPath($_) })
+    $dirs = @(Get-ChildItem -LiteralPath $Root -Directory -ErrorAction SilentlyContinue |
+              Sort-Object LastWriteTime -Descending)
+    foreach ($old in @($dirs | Select-Object -Skip 3)) {
+        if ($keep -contains [IO.Path]::GetFullPath($old.FullName)) { continue }
+        Remove-Item -LiteralPath $old.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Backup-CurrentInstall {
+    <# Writes the running files to <state>\backup\<ver> (via <ver>.tmp, so a crash never leaves a
+       half-written folder under the final name). '.complete' is written last, then the folder is
+       renamed. Returns the folder path. Throws if the copy fails. #>
     $dir  = Get-UpdateInstallDir
     $root = Join-Path (Get-UpdateStateDir) 'backup'
     $dest = Join-Path $root $script:Version
-    New-Item -ItemType Directory -Path $dest -Force | Out-Null
-    # A complete backup of this version already exists (from an earlier update): keep it
-    # rather than overwrite it with files that may be newer.
-    if (-not (Test-Path -LiteralPath (Join-Path $dest 'ProtonPortSync.ps1'))) {
-        foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
-            if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $dest -Force }
+    $tmp  = Join-Path $root ($script:Version + '.tmp')
+    New-Item -ItemType Directory -Path $root -Force | Out-Null
+
+    $pendingBackup = [string](Get-UpdateState).PendingBackup
+    $protect = @($dest, $pendingBackup)
+
+    if (Test-Path -LiteralPath $dest) {
+        if (Test-BackupComplete -BackupDir $dest) {
+            # A complete backup of this version already exists: keep it rather than overwrite it
+            # with files that may be newer.
+            Remove-OldBackups -Root $root -Protect $protect
+            return $dest
         }
+        # Incomplete (an interrupted earlier run, or a folder from an older version): redo it.
+        Remove-Item -LiteralPath $dest -Recurse -Force
     }
-    # keep only the three newest backups
-    Get-ChildItem -LiteralPath $root -Directory | Sort-Object LastWriteTime -Descending |
-        Select-Object -Skip 3 | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
+            if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $tmp -Force }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $tmp 'ProtonPortSync.ps1'))) {
+            throw 'ProtonPortSync.ps1 was not copied into the backup'
+        }
+        [IO.File]::WriteAllText((Join-Path $tmp '.complete'), $script:Version, (New-Object System.Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $dest
+    } catch {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+    Remove-OldBackups -Root $root -Protect $protect
     return $dest
 }
 
 function Restore-UpdateBackup {
+    <# Restores only from a complete backup; anything else throws before a file is touched. #>
     param([string]$BackupDir)
+    if (-not (Test-BackupComplete -BackupDir $BackupDir)) { throw "the backup in '$BackupDir' is incomplete" }
     $dir = Get-UpdateInstallDir
     foreach ($file in (Get-ChildItem -LiteralPath $BackupDir -File)) {
         if (-not (Test-UpdateFileName $file.Name)) { continue }
@@ -344,6 +411,10 @@ function Install-Update {
         }
 
         $backup = Backup-CurrentInstall
+        # Without a complete backup there is nothing to roll back to, so do not install.
+        if (-not (Test-BackupComplete -BackupDir $backup)) {
+            throw 'the backup of the current version is incomplete; the update was not installed'
+        }
 
         # The pending marker is written BEFORE any file is replaced, so a crash during the
         # copy is still visible to the next start.
@@ -351,6 +422,8 @@ function Install-Update {
         $state.PendingTo       = $Release.Version.ToString()
         $state.PendingAttempts = 0
         $state.PendingBackup   = $backup
+        $state.PendingSince    = [datetime]::UtcNow.ToString('o')
+        $state.RestoreFailed   = $false
         Save-UpdateState $state
 
         try {
@@ -361,9 +434,11 @@ function Install-Update {
             try { Restore-UpdateBackup -BackupDir $backup }
             catch { $restoreNote = "restoring the previous version also failed: $($_.Exception.Message)" }
             $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+            $state.PendingSince = ''; $state.RestoreFailed = $false
             Save-UpdateState $state
             throw "could not replace the files ($why); $restoreNote"
         }
+        Update-LauncherIfOld
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -407,10 +482,22 @@ function Invoke-AutoUpdate {
         }
 
         if ($state.PendingTo) {
-            # Do not stack a second update on one that has not been confirmed as running yet.
-            $result.Result  = 'pending'
-            $result.Message = "Version $($latest.Version) waits until the installed update $($state.PendingTo) is confirmed as running."
-            return $result
+            # A marker written by an older version has no start time: start the clock now.
+            if (-not $state.PendingSince) {
+                $state.PendingSince = [datetime]::UtcNow.ToString('o')
+                Save-UpdateState $state
+            }
+            $since = Get-PendingSince -State $state
+            $ageHours = 0
+            if ($null -ne $since) { $ageHours = ([datetime]::UtcNow - $since).TotalHours }
+            if ($ageHours -le 24) {
+                # Do not stack a second update on one that has not been confirmed as running yet.
+                $result.Result  = 'pending'
+                $result.Message = "Version $($latest.Version) waits until the installed update $($state.PendingTo) is confirmed as running."
+                return $result
+            }
+            # Unconfirmed for more than 24 hours: it no longer blocks newer releases.
+            Write-Log "Update $($state.PendingTo) has not been confirmed for more than 24 hours; it no longer blocks the update check." 'WARN'
         }
         Install-Update -Release $latest
         $result.Result  = 'updated'
@@ -437,16 +524,30 @@ function Register-UpdateStartAttempt {
     Save-UpdateState $state
 }
 
+function Get-PendingSince {
+    <# The pending marker's start time as a UTC DateTime, or $null when it is missing or unreadable. #>
+    param($State)
+    if (-not $State.PendingSince) { return $null }
+    if ($State.PendingSince -is [datetime]) { return $State.PendingSince.ToUniversalTime() }
+    try {
+        return [datetime]::Parse([string]$State.PendingSince, [Globalization.CultureInfo]::InvariantCulture,
+                                 [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    } catch { return $null }
+}
+
 function Resolve-PendingUpdate {
     <# Call once when the background service starts.
        Returns 'none', 'pending' (new version is on probation) or 'rollback' (the
-       previous version was restored: the caller must relaunch and exit). Never throws. #>
+       previous version was restored: the caller must relaunch and exit). 'none' is also
+       returned when a rollback was due but its restore failed; the marker is kept and the
+       restore is retried on the next start. Never throws. #>
     $state = Get-UpdateState
     if (-not $state.PendingTo) { return 'none' }
 
     if ($state.PendingTo -ne $script:Version) {
         # A different version is running than the one the marker was made for.
         $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+        $state.PendingSince = ''; $state.RestoreFailed = $false
         Save-UpdateState $state
         return 'none'
     }
@@ -460,29 +561,50 @@ function Resolve-PendingUpdate {
         return 'pending'
     }
 
-    Write-Log "Version $script:Version failed to stay running 3 times; rolling back to $($state.PendingFrom)." 'ERROR'
-    $restored = $false
-    if ($state.PendingBackup -and (Test-Path -LiteralPath $state.PendingBackup)) {
-        try {
-            Restore-UpdateBackup -BackupDir $state.PendingBackup
-            $restored = $true
-        } catch {
-            Write-Log "Rollback failed: $($_.Exception.Message)" 'ERROR'
-        }
-    } else {
-        Write-Log 'No backup found to restore.' 'ERROR'
+    Write-Log "Version $script:Version was not confirmed after 3 starts; rolling back to $($state.PendingFrom)." 'ERROR'
+    if (-not (Test-BackupComplete -BackupDir $state.PendingBackup)) {
+        # No complete backup exists, so there is nothing to restore: drop the marker and skip the version.
+        Write-Log 'No complete backup found to restore.' 'ERROR'
+        $state.SkipVersions = @($state.SkipVersions) + ('v' + $state.PendingTo)
+        $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+        $state.PendingSince = ''; $state.RestoreFailed = $false
+        Save-UpdateState $state
+        return 'none'
+    }
+    try {
+        Restore-UpdateBackup -BackupDir $state.PendingBackup
+    } catch {
+        # Keep the marker (and its backup) so the next start retries the restore.
+        Write-Log "Rollback failed, will retry on the next start: $($_.Exception.Message)" 'ERROR'
+        $state.RestoreFailed = $true
+        Save-UpdateState $state
+        return 'none'
     }
     $state.SkipVersions = @($state.SkipVersions) + ('v' + $state.PendingTo)
     $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+    $state.PendingSince = ''; $state.RestoreFailed = $false
     Save-UpdateState $state
-    if ($restored) { return 'rollback' }
-    return 'none'
+    return 'rollback'
+}
+
+function Reset-UpdateStartAttempts {
+    <# Called by the engine once this process has run for 10 minutes with no unhandled
+       sync-cycle exception. Sets the start count of the pending version back to 1, so
+       repeated restarts while qBittorrent is closed cannot reach the rollback limit.
+       Returns $true when the count was reset. Never called while a restore is outstanding. #>
+    $state = Get-UpdateState
+    if (-not $state.PendingTo -or ($state.PendingTo -ne $script:Version)) { return $false }
+    if ($state.RestoreFailed) { return $false }
+    $state.PendingAttempts = 1
+    Save-UpdateState $state
+    return $true
 }
 
 function Confirm-UpdateHealthy {
     $state = Get-UpdateState
     if ($state.PendingTo -and ($state.PendingTo -eq $script:Version)) {
         $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
+        $state.PendingSince = ''; $state.RestoreFailed = $false
         Save-UpdateState $state
         Write-Log "ProtonPortSync $script:Version is running normally; update confirmed." 'OK'
     }
@@ -509,6 +631,8 @@ function Get-NextUpdateCheck {
     if ($AfterError) { return $now.AddHours([math]::Min(1, $hours)) }
     $due = $now
     $state = Get-UpdateState
+    # An unreadable state file: retry on the one-hour error cadence, not every two minutes.
+    if ($script:UpdateStateUnreadable) { return $now.AddHours([math]::Min(1, $hours)) }
     if ($state.LastCheckUtc) {
         try {
             $raw = $state.LastCheckUtc
@@ -519,14 +643,38 @@ function Get-NextUpdateCheck {
                                           [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()
             }
             # A last-check time more than one interval in the future (clock change, damaged
-            # file) would postpone checks for too long: treat the check as due now.
+            # file) would postpone checks for too long: treat the check as due now (the
+            # 2-minute settle time below still applies). Otherwise the interval counts from
+            # that time, but never reaches beyond one interval from now.
             if ($last -gt $now.AddHours($hours)) { $due = $now }
-            else { $due = $last.AddHours($hours) }
+            else { $due = $last.AddHours($hours); if ($due -gt $now.AddHours($hours)) { $due = $now.AddHours($hours) } }
         } catch { }
     }
     $earliest = $now.AddMinutes(2)       # let the service settle first
     if ($due -gt $earliest) { return $due }
     return $earliest
+}
+
+function Update-LauncherIfOld {
+    <# After an install: an ASCII ProtonPortSync.vbs written by an older Setup is regenerated in
+       UTF-16 (with byte-order mark), the same content Setup writes. Never throws. #>
+    try {
+        $dir = Get-UpdateInstallDir
+        $launcher = Join-Path $dir 'ProtonPortSync.vbs'
+        if (-not (Test-Path -LiteralPath $launcher)) { return }
+        $head = [IO.File]::ReadAllBytes($launcher) | Select-Object -First 2
+        if ($head.Count -eq 2 -and $head[0] -eq 0xFF -and $head[1] -eq 0xFE) { return }
+        $psExe  = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $target = Join-Path $dir 'ProtonPortSync.ps1'
+        $vbs = @"
+Set sh = CreateObject("WScript.Shell")
+sh.Run """$psExe"" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$target""", 0, False
+"@
+        Set-Content -LiteralPath $launcher -Value $vbs -Encoding Unicode
+        Write-Log 'Regenerated ProtonPortSync.vbs in the current format.' 'INFO'
+    } catch {
+        Write-Log "Could not regenerate ProtonPortSync.vbs: $($_.Exception.Message)" 'WARN'
+    }
 }
 
 function Start-ServiceRelaunch {
@@ -538,9 +686,9 @@ function Start-ServiceRelaunch {
     $ps1 = Join-Path $dir 'ProtonPortSync.ps1'
     try {
         if (Test-Path -LiteralPath $vbs) {
-            Start-Process -FilePath 'wscript.exe' -ArgumentList @("`"$vbs`"") -WorkingDirectory $dir
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\wscript.exe') -ArgumentList @("`"$vbs`"") -WorkingDirectory $dir
         } else {
-            Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @(
+            Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @(
                 '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$ps1`"")
         }
         return $true
@@ -554,8 +702,12 @@ function Start-ServiceRelaunch {
 function Restart-RunningService {
     <# Used by a manual -Update: stop the old background copy and start the new one. #>
     $stopped = 0
+    # Only copies run from THIS install folder: the command line must contain the folder path
+    # followed by a backslash, so a copy in a similarly named folder is left alone.
+    $needle = (Get-UpdateInstallDir).TrimEnd('\') + '\'
     $procs = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'ProtonPortSync\.ps1' -and
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -and $_.CommandLine -match 'ProtonPortSync\.ps1' -and
+                       $_.CommandLine.IndexOf($needle, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
                        $_.CommandLine -notmatch '-(Once|Status|CheckUpdate|Update|SupportBundle)\b' -and
                        $_.CommandLine -notmatch 'Uninstall-ProtonPortSync' })
     foreach ($p in $procs) {

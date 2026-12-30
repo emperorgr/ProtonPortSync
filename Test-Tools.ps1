@@ -69,6 +69,13 @@ try {
     Write-StatusFile -Config $off -Cycle (New-Cycle) -Path $sf2
     Assert-That (-not (Test-Path -LiteralPath $sf2)) 'StatusFile=false writes nothing'
     Assert-That ((Get-StatusFilePath -ConfigPath (Join-Path $tmp 'config.json')) -eq (Join-Path $tmp 'status.json')) 'status.json sits next to config.json'
+    # If the rename fails (another program has the file open), the new text is copied over instead
+    $sfMove = Join-Path $tmp 'move-fallback.json'
+    function Move-Item { [CmdletBinding()] param($LiteralPath, $Destination, [switch]$Force) throw 'the file is in use' }
+    Write-StatusFile -Config $cfgBase -Cycle (New-Cycle -State 'vpn_down' -InSync $false -VpnPort $null -QbtPort $null) -Path $sfMove -Force
+    Remove-Item Function:\Move-Item
+    $mv = if (Test-Path -LiteralPath $sfMove) { Get-Content -LiteralPath $sfMove -Raw | ConvertFrom-Json } else { $null }
+    Assert-That (($null -ne $mv) -and ($mv.state -eq 'vpn_down') -and -not (Test-Path -LiteralPath "$sfMove.tmp")) 'when the rename fails, status.json is copied instead and the temp file is removed'
 
     # =========================================================================
     Write-Host 'OnPortChange hook'
@@ -155,11 +162,15 @@ try {
     Assert-That ($script:CheckedUrls.Count -eq 2 -and $script:PortReachable -eq $true -and -not (Test-LogHas 'CLOSED')) 'one closed result alone is not reported'
     Invoke-PortCheckIfDue -Config $pc -Cycle $cyc -Now $t0.AddMinutes(36)
     Assert-That ($script:PortReachable -eq $false -and (Test-LogHas 'looks CLOSED')) 'two closed results in a row are reported'
-    $script:FakeAnswer = $null; $before = $script:PortReachable
+    # An unknown answer clears the reachable flag and does not stamp a check time (no real answer was given).
+    $script:FakeAnswer = $null; $checkedBefore = $script:PortCheckedUtc
     Invoke-PortCheckIfDue -Config $pc -Cycle $cyc -Now $t0.AddMinutes(60)
-    Assert-That ($script:PortReachable -eq $before) 'an unreachable check service never changes the result'
+    Assert-That (($null -eq $script:PortReachable) -and ($script:PortCheckedUtc -eq $checkedBefore)) 'an unreachable check service clears the result and sets no check time'
+    $script:FakeAnswer = '0'; $script:LogLines.Clear()
+    Invoke-PortCheckIfDue -Config $pc -Cycle $cyc -Now $t0.AddMinutes(91)
+    Assert-That (($null -eq $script:PortReachable) -and -not (Test-LogHas 'CLOSED')) 'after an unknown answer the count starts again: one closed result is not reported'
     $script:FakeAnswer = '1'
-    Invoke-PortCheckIfDue -Config $pc -Cycle (New-Cycle -VpnPort 40404 -QbtPort 40404) -Now $t0.AddMinutes(61)
+    Invoke-PortCheckIfDue -Config $pc -Cycle (New-Cycle -VpnPort 40404 -QbtPort 40404) -Now $t0.AddMinutes(95)
     Assert-That ($null -eq $script:PortReachable) 'a new port resets the result until it is checked again'
     $n = $script:CheckedUrls.Count
     $script:PortReachable = $true; $script:PortCheckedUtc = '2026-06-01T12:00:00Z'
@@ -200,6 +211,10 @@ try {
     Assert-That ((-not (Has $r 'ERROR' 'banned')) -and (Has $r 'ERROR' 'denied the request')) 'a plain 403 is reported as a generic failure, not as a ban'
     $r = Get-HealthChecks -Snap (New-Snap @{ QbtOk = $false; QbtPort = $null; InSync = $false; QbtError = 'weird failure' }) -Config $cfgBase
     Assert-That (Has $r 'ERROR' 'weird failure') 'unknown error is passed through'
+    foreach ($phrase in 'unreachable', 'Unable to connect', 'actively refused', 'could not be reached', 'timed out', 'No connection') {
+        $r = Get-HealthChecks -Snap (New-Snap @{ QbtOk = $false; QbtPort = $null; InSync = $false; QbtError = "qBittorrent: $phrase" }) -Config $cfgBase
+        Assert-That (Has $r 'ERROR' 'Cannot reach qBittorrent') "a connection error with '$phrase' is reported as unreachable"
+    }
     $r = Get-HealthChecks -Snap (New-Snap @{ RandomPort = $true }) -Config $cfgBase
     Assert-That ((Has $r 'WARN' 'random port') -and (HintOf $r 'random port') -match 'untick') 'random port: warning with the exact option'
     $r = Get-HealthChecks -Snap (New-Snap @{ Upnp = $true }) -Config $cfgBase
@@ -229,6 +244,26 @@ try {
     Assert-That (($u2 -notmatch 'hunter2') -and ($u2 -notmatch 'alex:') -and ($u2 -match '\(removed\)@127\.0\.0\.1:8080/api')) 'user:password@ in URLs is removed'
     $u3 = ConvertTo-MaskedText -Text 'peer 2001:db8:85a3::8a2e:370:7334, loopback ::1, clock 12:00:00'
     Assert-That (($u3 -notmatch '2001:db8') -and ($u3 -match '\(ipv6\)') -and ($u3 -match '::1') -and ($u3 -match '12:00:00')) 'public IPv6 addresses are masked; ::1 and clock times stay'
+    Assert-That ((ConvertTo-MaskedText -Text '2001:db8::1') -eq '(ipv6)') 'a public IPv6 address on its own is masked'
+    Assert-That ((ConvertTo-MaskedText -Text '185.107.44.9') -eq 'x.x.x.x') 'a public IPv4 address on its own is masked'
+    Assert-That ((ConvertTo-MaskedText -Text '5.1.19041.4648') -eq '5.1.19041.4648') 'a four-part version number is untouched'
+    Assert-That ((ConvertTo-MaskedText -Text '999.1.1.1') -eq '999.1.1.1') 'an impossible IPv4 address is untouched'
+    Assert-That ((ConvertTo-MaskedText -Text '10:30::5') -eq '10:30::5') 'time-like text with :: is untouched'
+    Assert-That ((ConvertTo-MaskedText -Text 'Foo::Bar') -eq 'Foo::Bar') 'a name with :: is untouched'
+
+    # Profile folder: a look-alike folder is not masked, plain and JSON-escaped paths are
+    $savedProfile2 = $env:USERPROFILE; $env:USERPROFILE = 'C:\Users\Alex'
+    Assert-That ((ConvertTo-MaskedText -Text 'C:\Users\Alexandra\Docs') -eq 'C:\Users\Alexandra\Docs') 'C:\Users\Alexandra is not masked by C:\Users\Alex'
+    Assert-That ((ConvertTo-MaskedText -Text 'C:\Users\Alex\Docs') -eq '%USERPROFILE%\Docs') 'C:\Users\Alex\Docs is masked'
+    Assert-That ((ConvertTo-MaskedText -Text '{"p":"C:\\Users\\Alex\\Scripts\\hook.cmd"}') -eq '{"p":"%USERPROFILE%\\Scripts\\hook.cmd"}') 'a JSON-escaped profile path is masked'
+    Assert-That ((ConvertTo-MaskedText -Text '{"p":"C:\\Users\\Alexandra\\x"}') -eq '{"p":"C:\\Users\\Alexandra\\x"}') 'a JSON-escaped look-alike folder is not masked'
+    $savedLocal2 = $env:LOCALAPPDATA; $env:LOCALAPPDATA = 'D:\Local\Apps'
+    Assert-That ((ConvertTo-MaskedText -Text '{"d":"D:\\Local\\Apps\\PPS"}') -eq '{"d":"%LOCALAPPDATA%\\PPS"}') 'a JSON-escaped LOCALAPPDATA path is masked'
+    $env:LOCALAPPDATA = $savedLocal2
+    $jsonCfg = [pscustomobject]@{ WebUiUrl = 'http://127.0.0.1:8080'; LogDirectory = 'C:\Users\Alex\AppData\Roaming\Logs'; OnPortChange = 'C:\Users\Alex\hook.cmd' }
+    $jsonText = Get-MaskedConfigJson -Config $jsonCfg
+    Assert-That (($jsonText -notmatch 'C:\\\\Users') -and ($jsonText -match '%USERPROFILE%\\\\AppData\\\\Roaming\\\\Logs') -and ($jsonText -match '%USERPROFILE%\\\\hook\.cmd')) 'LogDirectory and OnPortChange in the config copy are masked after JSON escaping'
+    $env:USERPROFILE = $savedProfile2
 
     $remote = $cfgBase.PSObject.Copy(); $remote.WebUiUrl = 'http://nas.home.example:9090'; $remote.Username = 'alex'
     $mj = Get-MaskedConfigJson -Config $remote
@@ -262,7 +297,8 @@ try {
 
     # =========================================================================
     Write-Host 'Main script integration'
-    . (Join-Path $PSScriptRoot 'ProtonPortSync.ps1') -ConfigPath $cfgPath -Once
+    # Dot-sourcing only loads the engine's functions: its switches (such as -Once) are not run.
+    . (Join-Path $PSScriptRoot 'ProtonPortSync.ps1') -ConfigPath $cfgPath
     # (dot-sourcing replaced the stand-ins above with the real ones: re-create the test doubles)
     $script:LogLines = New-Object System.Collections.ArrayList
     function Write-Log { param([string]$Message, [string]$Level = 'INFO', [switch]$Force) [void]$script:LogLines.Add("$Level $Message") }

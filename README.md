@@ -111,7 +111,8 @@ service in the background. Omit it to run manually. `Setup.cmd` always passes `-
   stops with `No password: pass -Password or set $env:PROTONPORTSYNC_PASSWORD (-NonInteractive does not prompt).`
 * If the ProtonVPN Logs folder is not found automatically, pass `-LogDirectory`. Otherwise Setup stops with
   `ProtonVPN Logs folder not found. Pass it with -LogDirectory (-NonInteractive does not prompt).`
-* A failed login test stops Setup (there is no "save anyway" question).
+* A failed login test stops Setup with `Connection test failed; not saving (non-interactive).` (there is no
+  "save anyway" question).
 * Defaults: automatic updates **on** and the port check **off**, unless `-NoAutoUpdate` or `-PortCheck`
   say otherwise. Earlier answers in `config.json` are not kept for these two settings.
 
@@ -145,23 +146,31 @@ How it stays safe:
 
 * **Only tags of the form `vX.Y.Z` count**: a lowercase `v`, three numbers, nothing after them.
   Pre-releases (`v1.3.0-beta.1`), tags without the `v` and the macOS test builds (`macos-v...`) are ignored.
-* The public release feed is read first, the REST API is the fallback. The REST API skips releases
-  that GitHub marks as pre-release. The feed does not carry that flag, so there the **tag is the only
-  rule**: a release marked as pre-release but tagged `vX.Y.Z` is picked up.
+* The public release feed is read first, the REST API is the fallback. The feed does not carry the
+  pre-release flag, so the release it picks is checked once more through the REST API. A draft or
+  pre-release is dropped. If that check cannot be made (rate limit, network), the feed result stands.
 * Only a fixed list of file names is taken from the archive (the scripts, `*.cmd`, the README,
   CHANGELOG, LICENSE). Paths inside the zip are never used, Windows device names are skipped, and the
   extracted files are capped at 5 MB.
 * Before anything is replaced, every staged `.ps1` must parse, and the version inside
   `ProtonPortSync.ps1` must equal the release tag. A bad download changes nothing.
-* The update is recorded as **pending before the first file is copied**. The current files are backed
-  up first to `%LOCALAPPDATA%\ProtonPortSync\backup\<version>`. Only the **3 newest backups** are kept.
-* A new version must stay running for **3 minutes** and complete **3 sync cycles** without an error to be
-  confirmed. It gets up to **3 start attempts**. If it is still unconfirmed after those, the next start
-  restores the previous files (only the allow-listed names are restored) and that version is skipped from
-  then on.
-* While an update is still unconfirmed, no second update is installed.
-* The state file `update-state.json` that holds this bookkeeping is written atomically. If it exists but
-  cannot be read, it is never overwritten, and no update is installed until it is fixed or deleted.
+* The update is recorded as **pending before the first file is copied**. The current files are first copied to
+  `%LOCALAPPDATA%\ProtonPortSync\backup\<version>`. That folder counts as complete only when its `.complete`
+  marker has been written, and an update is not installed without a complete backup. Only the **3 newest
+  backups** are kept.
+* A new version is **confirmed** when either it has run for **3 minutes** and **3 sync cycles** ended in sync,
+  or it has run for **30 minutes** and **30 cycles** had no error (this covers a service that waits for
+  qBittorrent or a forwarded port).
+* Every start of an unconfirmed version counts. The first **3 unconfirmed starts** are allowed. On the
+  **fourth**, the next start restores the previous files (only the allow-listed names are restored) and that
+  version is skipped from then on. A version that has run for 10 minutes without an unhandled error resets
+  this count to 1.
+* If the restore itself fails, the pending marker is kept and the restore is retried on the next start.
+* While an update is still unconfirmed, no second update is installed, for up to **24 hours**. After that an
+  unconfirmed update no longer blocks the check.
+* The state file `update-state.json` that holds this bookkeeping is written atomically. An empty file counts as
+  defaults. If the file exists but cannot be read, it is never overwritten, the checks back off to one hour, and
+  no update is installed until it is fixed or deleted.
 * A folder that is a **git checkout** is never auto-updated (use `git pull`).
 * The log says what happened: `Updated ProtonPortSync 1.2.0 -> 1.2.1. Restarting.`
 
@@ -232,7 +241,8 @@ See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 # run in the foreground
 .\ProtonPortSync.ps1
 
-# poll interval in seconds; without this option IntervalSeconds in config.json is used (default 20, minimum 5)
+# poll interval in seconds; without this option (or with 0) IntervalSeconds in config.json is used
+# (20 if that is 0 or missing). The final value is never below 5
 .\ProtonPortSync.ps1 -IntervalSeconds 30
 
 # zip with logs, checks and settings (secrets removed) to attach to a bug report
@@ -255,8 +265,8 @@ not announced a forwarded port"* (Port Forwarding is off in the Proton app), or 
 qBittorrent"* (Web UI switched off). It changes no settings (it does refresh the gateway's port mapping,
 as the service does).
 
-**`-Status` does not retry a rejected password.** If `status.json` says `auth_failed` and `config.json`
-has not changed since, `-Status` shows that and does not log in. Each failed login counts towards
+**`-Status` and `-Once` do not retry a rejected password.** If `status.json` says `auth_failed` and `config.json`
+has not changed since, both show that and do not log in. Each failed login counts towards
 qBittorrent's ban. The check is lifted when `config.json` changes (re-run Setup).
 
 **`status.json`.** After every change the service writes `%LOCALAPPDATA%\ProtonPortSync\status.json`
@@ -264,7 +274,7 @@ qBittorrent's ban. The check is lifted when `config.json` changes (re-run Setup)
 byte-order mark:
 
 ```json
-{ "version": "1.3.1", "state": "in_sync", "inSync": true, "vpnConnected": true,
+{ "version": "1.3.2", "state": "in_sync", "inSync": true, "vpnConnected": true,
   "forwardedPort": 51820, "qbittorrentPort": 51820, "lastPortChangeUtc": "2026-11-28T09:14:02Z",
   "lastError": null, "portReachable": null, "portCheckedUtc": null, "updatedUtc": "2026-11-28T09:20:10Z" }
 ```
@@ -299,7 +309,7 @@ reported after two closed results in a row, and a service that does not answer i
 * the last 1000 lines of `ProtonPortSync.log` and of `ProtonPortSync.log.old`.
 
 Masked: public IPv4 and IPv6 addresses, remote hostnames (in the WebUI URL and in log text), user name and
-password inside URLs, and your profile folder paths. Private addresses such as `192.168.x.x` stay readable.
+password inside URLs, and your profile folder paths, both as written and as escaped inside JSON. Private addresses such as `192.168.x.x` stay readable.
 Look inside before you share it.
 
 ## Behaviour in each situation

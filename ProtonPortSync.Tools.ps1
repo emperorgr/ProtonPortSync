@@ -55,8 +55,12 @@ function Write-StatusFile {
     $data['updatedUtc'] = $now.ToString('yyyy-MM-ddTHH:mm:ssZ')
     try {
         $tmp = "$Path.tmp"
-        Write-Utf8File -Path $tmp -Text ((@($data | ConvertTo-Json)) -join "`r`n")
-        Move-Item -LiteralPath $tmp -Destination $Path -Force
+        try {
+            Write-Utf8File -Path $tmp -Text ((@($data | ConvertTo-Json)) -join "`r`n")
+            try { Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop }
+            catch { Copy-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop }
+        }
+        finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
         $script:StatusSignature = $signature
         $script:StatusWrittenAt = $now
     } catch { }
@@ -209,7 +213,9 @@ function Invoke-PortCheckIfDue {
     $script:NextPortCheck = $Now.AddMinutes($minutes)
 
     $result = Test-PortReachable -Config $Config -Port $port
-    $script:PortCheckedUtc = $Now.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    if ($result -eq $true -or $result -eq $false) {      # only a real answer gets a timestamp
+        $script:PortCheckedUtc = $Now.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
     if ($result -eq $true) {
         $script:PortCheckClosedCount = 0
         $script:PortReachable = $true
@@ -230,7 +236,9 @@ function Invoke-PortCheckIfDue {
     }
     else {
         # An unknown answer restarts the two-closed rule: only consecutive closed results count.
+        # It also clears the reachable flag, so a stale value never sits next to a fresh timestamp.
         $script:PortCheckClosedCount = 0
+        $script:PortReachable = $null
         Write-Log 'Port check service gave no usable answer; will try again later.' 'INFO'
     }
 }
@@ -283,7 +291,8 @@ function Get-HealthChecks {
             $items.Add((New-HealthItem 'ERROR' 'qBittorrent has banned this computer after too many failed logins.' `
                 'Restart qBittorrent (this clears the ban), then check the password with Setup.'))
         }
-        elseif ($msg -match 'unreachable|Unable to connect|refused|timed out|No connection') {
+        # Same wording the engine classifies as qbt_unreachable, plus the engine's own "WebAPI unreachable" text.
+        elseif ($msg -match 'unreachable|Unable to connect|actively refused|could not be reached|timed out|No connection') {
             $items.Add((New-HealthItem 'ERROR' "Cannot reach qBittorrent at $webUi." `
                 'Start qBittorrent and turn on the Web UI (Tools > Options > Web UI). Portable copies have it off by default.'))
         }
@@ -348,7 +357,8 @@ function ConvertTo-MaskedText {
     $ci = [Text.RegularExpressions.RegexOptions]::IgnoreCase
 
     # URLs: keep scheme, port and path; hide user info and any host that is not this computer.
-    $Text = [regex]::Replace($Text, '\b([a-z][a-z0-9+.\-]*://)(?:([^/\s@]+)@)?(\[[^\]\s/]*\]|[^/\s:?#"''<>\[\]]+)', {
+    # Bounded (scheme, user info and host lengths) so a long hostile string cannot make the match backtrack badly.
+    $Text = [regex]::Replace($Text, '\b([a-z][a-z0-9+.\-]{0,30}://)(?:([^/\s@]{1,253})@)?(\[[^\]\s/]{1,253}\]|[^/\s:?#"''<>\[\]]{1,253})', {
         param($m)
         $auth = ''
         if ($m.Groups[2].Success) { $auth = '(removed)@' }
@@ -358,34 +368,47 @@ function ConvertTo-MaskedText {
     }, $ci)
 
     $private = '^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2[0-9]|3[0-1])\.)'
+    # IPv4: only four octets that are each 0-255 and a public address are masked (versions such as 5.1.19041.4648 stay).
     $Text = [regex]::Replace($Text, '\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b', {
         param($m)
+        for ($i = 1; $i -le 4; $i++) { if ([int]$m.Groups[$i].Value -gt 255) { return $m.Value } }
         if ($m.Value -match $private) { return $m.Value }
         return 'x.x.x.x'
     })
 
-    # IPv6 addresses (::1 stays: it is this computer). Needs "::" or eight groups, so times like 12:00:00 are safe.
+    # IPv6 addresses (::1 stays: it is this computer). Full form (8 groups) or a "::" form with hex on at least
+    # one side, groups 1-4 hex digits, bounded repetition. Time-like text such as 10:30::5 (every group is
+    # short and decimal) is left alone.
     $Text = [regex]::Replace($Text, '(?<![0-9A-Za-z:])(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}|[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6}::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})?|::[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,6})(?![0-9A-Za-z:])', {
         param($m)
         if ($m.Value -eq '::1') { return $m.Value }
+        $wide = $false
+        foreach ($g in $m.Value.Split(':')) { if ($g -match '[A-Fa-f]|[0-9]{3}') { $wide = $true } }
+        if (-not $wide) { return $m.Value }
         return '(ipv6)'
     })
 
-    # Profile folder: any letter case, and the 8.3 short name (e.g. ALEXDO~1) when Windows has one.
+    # Folder replacements. Each folder is matched in any letter case, as plain text and as JSON-escaped text
+    # (each backslash doubled), and the match must end at a path separator, quote, whitespace or the end of the
+    # text, so C:\Users\Alex does not hit C:\Users\Alexandra. The profile comes before LOCALAPPDATA.
+    $pairs = New-Object System.Collections.Generic.List[object]
     $profileDir = $env:USERPROFILE
     if ($profileDir -and $profileDir.Length -gt 3) {
+        # Also the 8.3 short name (e.g. ALEXDO~1) when Windows has one.
         $variants = New-Object System.Collections.Generic.List[string]
         $variants.Add($profileDir)
         try {
             $short = (New-Object -ComObject Scripting.FileSystemObject).GetFolder($profileDir).ShortPath
             if ($short) { $variants.Add([string]$short) }
         } catch { }
-        foreach ($v in $variants) {
-            $Text = [regex]::Replace($Text, [regex]::Escape($v), '%USERPROFILE%', $ci)
-        }
+        foreach ($v in $variants) { $pairs.Add(@($v, '%USERPROFILE%')) }
     }
-    if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Length -gt 3) {
-        $Text = [regex]::Replace($Text, [regex]::Escape($env:LOCALAPPDATA), '%LOCALAPPDATA%', $ci)
+    if ($env:LOCALAPPDATA -and $env:LOCALAPPDATA.Length -gt 3) { $pairs.Add(@($env:LOCALAPPDATA, '%LOCALAPPDATA%')) }
+    $boundary = '(?=[\\/"''\s]|\z)'
+    foreach ($pair in $pairs) {
+        foreach ($form in @([string]$pair[0], ([string]$pair[0]).Replace('\', '\\'))) {
+            $Text = [regex]::Replace($Text, ([regex]::Escape($form) + $boundary), [string]$pair[1], $ci)
+        }
     }
     return $Text
 }
@@ -406,6 +429,11 @@ function Get-MaskedConfigJson {
                 $copy['WebUiUrl'] = '{0}://(remote-host):{1}' -f $u.Scheme, $u.Port
             }
         } catch { }
+    }
+    # Mask every other string value (LogDirectory, OnPortChange, PortCheckUrl, ...) before serializing, so the
+    # profile path is found in its plain form, not in the JSON-escaped form that ConvertTo-Json produces.
+    foreach ($k in @($copy.Keys)) {
+        if ($copy[$k] -is [string]) { $copy[$k] = ConvertTo-MaskedText -Text $copy[$k] }
     }
     return (ConvertTo-MaskedText -Text ($copy | ConvertTo-Json -Depth 5))
 }

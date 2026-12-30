@@ -28,6 +28,8 @@ How it works
 import argparse
 import datetime
 import getpass
+import glob
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -56,7 +58,7 @@ try:
 except ImportError:  # pragma: no cover - not available on Windows
     fcntl = None
 
-__version__ = '0.2.1-beta.1'
+__version__ = '0.2.2-beta.1'
 SYSFS_NET = '/sys/class/net'
 
 SERVICE_NAME = 'protonportsync.service'
@@ -87,6 +89,8 @@ STATUS_WRITE_SECONDS = 300
 HOOK_TIMEOUT = 15
 HOOK_JOIN_SECONDS = 2            # a sync cycle waits this long for a quick hook before moving on
 RESTART_SECONDS = 30             # systemd: pause before restarting after a failure
+EXIT_BUSY = 75                   # EX_TEMPFAIL: another instance holds the lock; systemd restarts on non-zero exit
+PASSWORD_RETRY_SECONDS = 60      # a failed password lookup (e.g. locked keyring) is not repeated sooner
 APPLY_SETTLE_SECONDS = 0.4       # pause after setPreferences before reading the values back
 MIN_INTERVAL_SECONDS = 5
 MIN_BAN_WAIT_SECONDS = 30
@@ -556,6 +560,10 @@ class State:
         self.qbt_key = None
         self.last_port = None
         self.auth_failed_stamp = None
+        self.auth_failed_hash = None      # short SHA-256 of the password qBittorrent rejected
+        self.auth_recheck_at = 0.0
+        self.password_failed_until = 0.0  # a failed keyring/file lookup is not repeated before this time
+        self.password_error = ''
         self.ban_until = 0.0
         self.http_warned = False
         self.iface_missing_logged = False
@@ -589,32 +597,88 @@ def _auth_stamp(config_path):
     return (_config_stamp(config_path), _config_stamp(password_file()))
 
 
+def _hash_password(password):
+    """Short SHA-256 used to tell whether the password is still the one qBittorrent rejected."""
+    return hashlib.sha256(password.encode('utf-8')).hexdigest()[:16]
+
+
+def _resolve_password(cfg, state):
+    """get_password, except that a failed lookup is remembered for PASSWORD_RETRY_SECONDS."""
+    now = time.time()
+    if state.password_failed_until > now:
+        raise ConfigError(state.password_error)
+    try:
+        password = get_password(cfg)
+    except ConfigError as exc:
+        state.password_failed_until = now + PASSWORD_RETRY_SECONDS
+        state.password_error = str(exc)
+        raise
+    state.password_failed_until = 0.0
+    return password
+
+
 def _connect(cfg, state, force=False):
-    """Reuse the qBittorrent session unless forced, missing, or its URL, username or password changed."""
-    password = get_password(cfg)
-    key = (cfg['webui_url'], cfg['username'], password)
-    if force or state.qbt is None or state.qbt_key != key:
-        client = Qbt(cfg['webui_url'], cfg['username'], password)
+    """Reuse the qBittorrent session unless forced, missing, or its URL or username changed.
+    The password is resolved only when a login is really needed."""
+    key = (cfg['webui_url'], cfg['username'])
+    if not force and state.qbt is not None and state.qbt_key == key:
+        return state.qbt
+    password = _resolve_password(cfg, state)
+    client = Qbt(cfg['webui_url'], cfg['username'], password)
+    try:
         client.login()
-        state.qbt = client
-        state.qbt_key = key
-    return state.qbt
+    except QbtAuthError:
+        state.auth_failed_hash = _hash_password(password)
+        raise
+    state.qbt = client
+    state.qbt_key = key
+    return client
 
 
-def _auth_blocked(config_path):
-    """True when status.json already records a rejected login and neither the config nor the
-    password file has changed since, so a status or support-bundle run must not log in again."""
+def _still_rejected(cfg, state):
+    """True while the password qBittorrent rejected is the one in use. Rechecked at most every
+    PASSWORD_RETRY_SECONDS so the keyring is not read on every cycle. Unresolvable counts as unchanged."""
+    now = time.time()
+    if now < state.auth_recheck_at:
+        return True
+    state.auth_recheck_at = now + PASSWORD_RETRY_SECONDS
+    try:
+        password = _resolve_password(cfg, state)
+    except ConfigError:
+        return True
+    return _hash_password(password) == state.auth_failed_hash
+
+
+def _rejection_record(config_path):
+    """The password hash that status.json records as rejected, when that record is still current:
+    status.json says auth_failed and neither the config nor the password file is newer than it.
+    Otherwise None. Reads no password."""
     path = status_path(config_path)
     try:
         with open(path, 'r', encoding='utf-8') as fh:
             data = json.load(fh)
     except (OSError, ValueError):
-        return False
+        return None
     stamp = _config_stamp(path)
     if not isinstance(data, dict) or data.get('state') != 'auth_failed' or stamp is None:
-        return False
+        return None
     changed = [t for t in (_config_stamp(config_path), _config_stamp(password_file())) if t is not None]
-    return all(t <= stamp for t in changed)
+    if not all(t <= stamp for t in changed):
+        return None
+    value = data.get('rejectedPasswordHash')
+    return value if isinstance(value, str) and value else None
+
+
+def _persisted_rejection(cfg, config_path):
+    """The rejected-password hash from status.json when the password in use now is that same password,
+    else None. The password is read only when status.json records a rejection."""
+    stored = _rejection_record(config_path)
+    if stored is None:
+        return None
+    try:
+        return stored if _hash_password(get_password(cfg)) == stored else None
+    except ConfigError:
+        return None
 
 
 def sync_cycle(cfg, state, config_path):
@@ -647,11 +711,12 @@ def sync_cycle(cfg, state, config_path):
 
     # After a rejected password do NOT keep retrying: five bad logins get this IP banned.
     if state.auth_failed_stamp is not None:
-        if _auth_stamp(config_path) == state.auth_failed_stamp:
+        if _auth_stamp(config_path) == state.auth_failed_stamp and _still_rejected(cfg, state):
             state.cycle.update(state='auth_failed', error='qBittorrent rejected the username or password.')
             return False
         state.auth_failed_stamp = None
-        log.info('Configuration changed; retrying qBittorrent login.')
+        state.auth_failed_hash = None
+        log.info('Configuration or password changed; retrying qBittorrent login.')
 
     parsed = urllib.parse.urlparse(cfg['webui_url'])
     if (not state.http_warned and parsed.scheme == 'http'
@@ -694,9 +759,18 @@ def sync_cycle(cfg, state, config_path):
         else:
             wants_port = 'listen_port' in changes
             wants_iface = 'current_network_interface' in changes
+            old_port = int(prefs.get('listen_port', 0))
             client.set_preferences(changes)
             time.sleep(APPLY_SETTLE_SECONDS)
-            after = client.preferences()
+            try:
+                after = client.preferences()
+            except QbtError:
+                if wants_port:                        # the write was accepted; only the read-back failed
+                    _record_port_change(cfg, state, config_path, old_port, port)
+                raise
+            # Recorded before the interface check, so a rejected interface does not hide the port change.
+            if wants_port and int(after.get('listen_port', 0)) == port:
+                _record_port_change(cfg, state, config_path, old_port, port)
             if wants_port and int(after.get('listen_port', 0)) != port:
                 log.error('qBittorrent did not accept the new port (still %s).', after.get('listen_port'))
                 state.cycle.update(state='error', qbittorrent_port=int(after.get('listen_port', 0)),
@@ -709,9 +783,6 @@ def sync_cycle(cfg, state, config_path):
             if wants_iface:
                 parts.append('network interface "%s" -> "%s"' % (current_iface, iface))
             state.cycle['qbittorrent_port'] = int(after.get('listen_port', 0))
-            if wants_port:
-                state.last_port_change = _iso(time.time())
-                _start_hook(cfg, int(prefs.get('listen_port', 0)), port)
             if iface_rejected:
                 log.error('qBittorrent did not accept network interface "%s" (still "%s").',
                           iface, after.get('current_network_interface'))
@@ -790,6 +861,8 @@ def write_status(cfg, state, path, force=False, now=None):
         'portReachable': state.port_reachable,
         'portCheckedUtc': state.port_checked_utc,
     }
+    if cyc['state'] == 'auth_failed' and state.auth_failed_hash:
+        data['rejectedPasswordHash'] = state.auth_failed_hash     # a hash, never the password itself
     signature = json.dumps(data, sort_keys=True)
     now = time.time() if now is None else now
     if (not force and signature == state.status_signature
@@ -862,6 +935,17 @@ def _start_hook(cfg, old_port, new_port):
     worker.join(HOOK_JOIN_SECONDS)
 
 
+def _record_port_change(cfg, state, config_path, old_port, port):
+    """qBittorrent accepted a new listen_port: note the time, run the hook and persist last_applied_port."""
+    state.last_port_change = _iso(time.time())
+    _start_hook(cfg, old_port, port)
+    cfg['last_applied_port'] = port
+    try:
+        save_last_applied_port(config_path, port)
+    except (OSError, ConfigError):
+        pass
+
+
 def fetch_text(url, timeout=10):
     """Small GET returning text, or None on any failure (tests replace this)."""
     try:
@@ -880,6 +964,14 @@ def check_port_reachable(cfg, port):
         return None
     text = text.strip()
     return True if text == '1' else False if text == '0' else None
+
+
+def port_check_minutes(cfg):
+    """The configured interval between internet port checks (at least PORT_CHECK_MIN_MINUTES)."""
+    try:
+        return max(PORT_CHECK_MIN_MINUTES, int(cfg.get('port_check_minutes') or DEFAULTS['port_check_minutes']))
+    except (TypeError, ValueError):
+        return DEFAULTS['port_check_minutes']
 
 
 def port_check_if_due(cfg, state, now=None):
@@ -906,11 +998,7 @@ def port_check_if_due(cfg, state, now=None):
         state.next_port_check = now + PORT_CHECK_SETTLE_SECONDS
     if now < state.next_port_check:
         return
-    try:
-        minutes = max(PORT_CHECK_MIN_MINUTES, int(cfg.get('port_check_minutes') or DEFAULTS['port_check_minutes']))
-    except (TypeError, ValueError):
-        minutes = DEFAULTS['port_check_minutes']
-    state.next_port_check = now + minutes * 60
+    state.next_port_check = now + port_check_minutes(cfg) * 60
     result = check_port_reachable(cfg, port)
     state.port_checked_utc = _iso(now)
     if result is True:
@@ -956,7 +1044,7 @@ def gather_snapshot(cfg, config_path=None):
             snap['port'] = udp[1]
     snap['vpn_iface'] = detect_vpn_interface(gw)
     try:
-        if config_path and _auth_blocked(config_path):
+        if config_path and _persisted_rejection(cfg, config_path):
             raise QbtAuthError('qBittorrent rejected the username or password at the last sync. '
                                'Run "setup" again.')
         client = Qbt(cfg['webui_url'], cfg['username'], get_password(cfg))
@@ -1072,17 +1160,56 @@ def _mask_ip(match):
     return match.group(0) if (ip.is_private or ip.is_loopback or ip.is_link_local) else 'x.x.x.x'
 
 
-_IPV6 = re.compile(r'(?<![0-9A-Za-z_:])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]*(?![0-9A-Za-z_:])')
+_IPV6 = re.compile(r'(?<![0-9A-Za-z_:])(?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f:.]{0,45}(?![0-9A-Za-z_:])')
 _USERINFO = re.compile(r'\b([A-Za-z][A-Za-z0-9+.\-]*://)[^\s/?#@]*@')
 
 
 def _mask_ipv6(match):
     text = match.group(0)
+    if not re.search(r'[0-9A-Fa-f]', text):
+        return text                       # a bare '::' is ordinary punctuation, not an address
     try:
         ip = ipaddress.IPv6Address(text)
     except ValueError:
         return text
     return text if ip == ipaddress.IPv6Address('::1') else '(ipv6)'
+
+
+def _is_local_host(host):
+    if host.lower() == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+_URL = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^\s'\"<>]+)")     # the whole URL, path and query included
+_URL_TRAILING = '.,;:)]'    # punctuation that ends a sentence or a bracket, not a URL
+
+
+def _mask_url(match):
+    """Keep scheme, port and (for a local host) the host; drop user name, password, path, query and
+    fragment, and any remote host. Never raises: a URL that cannot be parsed is replaced as a whole."""
+    scheme, token = match.group(1), match.group(2)
+    core = token
+    while core and core[-1] in _URL_TRAILING:    # 'http://127.0.0.1:8080.' -> the full stop is not the port
+        if core[-1] == ']' and '[' in core:      # keep the brackets of an IPv6 literal: http://[::1]
+            break
+        if core[-1] == ')' and '(' in core:      # a masked 'http://(remote-host)' is masked again unchanged
+            break
+        core = core[:-1]
+    trail = token[len(core):]
+    authority = re.split(r'[/?#]', core)[0]
+    try:
+        parts = urllib.parse.urlsplit(scheme + authority)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return scheme + '(redacted)' + trail
+    suffix = ':%d' % port if port else ''
+    if host and _is_local_host(host):
+        return scheme + ('[%s]' % host if ':' in host else host) + suffix + trail
+    return scheme + REMOTE_HOST_TEXT + suffix + trail
 
 
 def _remote_webui(url):
@@ -1091,7 +1218,7 @@ def _remote_webui(url):
         host = urllib.parse.urlparse(str(url or '')).hostname
     except ValueError:
         return None
-    if not host or host in LOCAL_HOSTS:
+    if not host or _is_local_host(host):
         return None
     return host
 
@@ -1105,12 +1232,14 @@ def _remote_host_patterns(host):
 
 
 def mask_text(text, webui_url=None):
-    """Remove URL user names and passwords, public IPv4 and IPv6 addresses, a remote WebUI host
-    and the home folder path from text that may be shared."""
+    """Mask what should not be shared: URL user names and passwords, the path, query and fragment of every
+    non-local URL, a remote WebUI host written as host:port, public IPv4 and IPv6 addresses, and the home
+    folder path."""
     text = _USERINFO.sub(r'\1', text or '')
+    text = _URL.sub(_mask_url, text)
+    host = _remote_webui(webui_url)
     text = _IPV4.sub(_mask_ip, text)
     text = _IPV6.sub(_mask_ipv6, text)
-    host = _remote_webui(webui_url)
     if host:
         for pattern in _remote_host_patterns(host):
             text = pattern.sub(REMOTE_HOST_TEXT, text)
@@ -1150,6 +1279,15 @@ def health_report(snap, items):
     return mask_text('\n'.join(lines) + '\n', snap.get('webui_url'))
 
 
+_REJECTED_HASH = re.compile(r'("rejectedPasswordHash"\s*:\s*)"[^"]*"')
+
+
+def _drop_rejected_hash(text):
+    """status.json holds rejectedPasswordHash (an unsalted hash of the password) after an auth_failed.
+    The support bundle never carries the hash: its value is replaced with "(removed)"."""
+    return _REJECTED_HASH.sub(lambda match: match.group(1) + '"(removed)"', text)
+
+
 def _tail(path, count=BUNDLE_LOG_LINES):
     try:
         with open(path, 'r', encoding='utf-8', errors='replace') as fh:
@@ -1167,15 +1305,19 @@ def make_support_bundle(cfg, snap, config_path, out_dir):
                ('config.json', masked_config(cfg))]
     status = _tail(status_path(config_path))
     if status is not None:
-        entries.append(('status.json', mask_text(status, cfg.get('webui_url'))))
+        entries.append(('status.json', mask_text(_drop_rejected_hash(status), cfg.get('webui_url'))))
     names = ['ProtonPortSync.log', 'ProtonPortSync.log.1'] + list(EXTRA_LOG_NAMES)
     for name in names:
         text = _tail(os.path.join(log_dir(), name))
         if text is not None:
             entries.append((name, mask_text(text, cfg.get('webui_url'))))
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name, text in entries:
-            zf.writestr(name, text)
+    # Created 0600 from the start: the bundle holds the masked settings and the log.
+    fd = os.open(zip_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'wb') as raw:
+        os.fchmod(raw.fileno(), 0o600)            # also when a file of that name already existed
+        with zipfile.ZipFile(raw, 'w', zipfile.ZIP_DEFLATED) as zf:
+            for name, text in entries:
+                zf.writestr(name, text)
     return zip_path
 
 
@@ -1256,15 +1398,24 @@ def setup_logging(quiet):
 _lock_handle = None
 
 
+class LockError(Exception):
+    pass
+
+
 def acquire_lock():
     """Single-instance lock, taken without waiting. Released automatically when the process dies.
-    Returns False when another process holds it. Repeated calls in one process succeed at once."""
+    Returns False when another process holds it. Repeated calls in one process succeed at once.
+    Raises LockError when the lock file cannot be created (for example an unwritable support folder)."""
     global _lock_handle
     if fcntl is None or _lock_handle is not None:
         return True
-    os.makedirs(support_dir(), exist_ok=True)
-    # O_RDWR|O_CREAT rather than 'w': opening for write must not truncate the file another process holds.
-    fd = os.open(os.path.join(support_dir(), 'ProtonPortSync.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    path = os.path.join(support_dir(), 'ProtonPortSync.lock')
+    try:
+        os.makedirs(support_dir(), exist_ok=True)
+        # O_RDWR|O_CREAT rather than 'w': opening for write must not truncate the file another process holds.
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise LockError('Cannot create the lock file %s: %s' % (path, exc.strerror or exc))
     handle = os.fdopen(fd, 'r+')
     try:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1275,21 +1426,53 @@ def acquire_lock():
     return True
 
 
+def release_lock():
+    """Give the lock up now. Closing the file drops the flock, so another process can take it."""
+    global _lock_handle
+    if _lock_handle is not None:
+        _lock_handle.close()
+        _lock_handle = None
+
+
+def _take_lock_quietly():
+    """For one-shot commands: they never wait, and carry on without the lock if it cannot be made."""
+    try:
+        acquire_lock()
+    except LockError as exc:
+        log.warning('%s; continuing without the single-instance lock.', exc)
+
+
 # --------------------------------------------------------------------------- commands
 
-def cmd_once(args):
+def _once(args, guarded):
+    """One sync cycle. guarded=False is setup's own first sync: it must log in with the password just entered."""
     setup_logging(quiet=False)
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
         print(exc)
         return 1
-    acquire_lock()          # taken only when the service is not running; never waits
+    _take_lock_quietly()    # never waits
     log.info('Running single sync cycle (version %s).', __version__)
     state = State()
+    if guarded:
+        rejected = _persisted_rejection(cfg, args.config)
+        if rejected:
+            # status.json already records this password as rejected: do not log in again (five bad logins ban the IP).
+            state.cycle = new_cycle()
+            state.cycle.update(state='auth_failed', error='qBittorrent rejected the username or password.')
+            state.auth_failed_hash = rejected
+            log.error('qBittorrent rejected the username or password at the last sync. '
+                      'Not retrying until the configuration changes - run "setup" again.')
+            write_status(cfg, state, status_path(args.config), force=True)
+            return 1
     ok = sync_cycle(cfg, state, args.config)
     write_status(cfg, state, status_path(args.config), force=True)
     return 0 if ok else 1
+
+
+def cmd_once(args):
+    return _once(args, guarded=True)
 
 
 def _poll_interval(args, cfg):
@@ -1303,9 +1486,19 @@ def _poll_interval(args, cfg):
 
 def cmd_run(args):
     setup_logging(quiet=not sys.stdout.isatty())
-    if not acquire_lock():
-        log.warning('Another instance is already running. Exiting.')
-        return 0
+    try:
+        locked = acquire_lock()
+    except LockError as exc:
+        log.error('%s', exc)
+        print(exc, file=sys.stderr)                # the journal sees stderr even when the log is quiet
+        return 1
+    if not locked:
+        # Non-zero on purpose: systemd (Restart=on-failure) retries after RESTART_SECONDS; a clean exit would not.
+        message = ('Exiting: another ProtonPortSync instance is already running (exit code %d; systemd retries).'
+                   % EXIT_BUSY)
+        log.error('%s', message)
+        print(message, file=sys.stderr)
+        return EXIT_BUSY
     try:
         cfg = load_config(args.config)
     except ConfigError as exc:
@@ -1390,8 +1583,15 @@ def cmd_status(args):
 
 
 def _quote_unit(value):
-    """Quote one systemd word. % and $ are doubled so systemd does not expand them."""
+    """Quote one ExecStart= word. % and $ are doubled so systemd does not expand them."""
     escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$')
+    return '"%s"' % escaped
+
+
+def _quote_env(value):
+    """Quote one Environment= assignment. systemd does not expand $ there (no $$), but it does expand
+    % specifiers, so % is doubled."""
+    escaped = value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
     return '"%s"' % escaped
 
 
@@ -1406,7 +1606,7 @@ def build_unit(python, script, config=None, env=None):
     if config:
         exec_line += ' --config %s' % _quote_unit(config)
     exec_line += ' run'
-    env_lines = ''.join('Environment=%s\n' % _quote_unit('%s=%s' % (key, value))
+    env_lines = ''.join('Environment=%s\n' % _quote_env('%s=%s' % (key, value))
                         for key, value in sorted((env or {}).items()))
     return (
         '[Unit]\n'
@@ -1478,9 +1678,12 @@ def cmd_install(args):
 
 def _purge_files(plan):
     """Delete only the known files in each folder, then remove each folder that is left empty.
-    A folder must be absolute and must not be / or the home folder; anything else is skipped."""
+    Names are literal file names or glob patterns (escape literal names with glob.escape).
+    A folder must be absolute and must not be / or the home folder; anything else is skipped.
+    Returns the paths of the files that were removed."""
     home = os.path.realpath(os.path.expanduser('~'))
     folders = []
+    removed = []
     for folder, names in plan:
         if not folder or not os.path.isabs(folder):
             continue
@@ -1491,10 +1694,13 @@ def _purge_files(plan):
         if not os.path.isdir(real):
             continue
         for name in names:
-            try:
-                os.remove(os.path.join(real, name))
-            except OSError:
-                pass
+            for path in glob.glob(os.path.join(glob.escape(real), name)):
+                if os.path.isfile(path):
+                    try:
+                        os.remove(path)
+                        removed.append(path)
+                    except OSError:
+                        pass
         if real not in folders:
             folders.append(real)
     for real in folders:
@@ -1503,6 +1709,7 @@ def _purge_files(plan):
         except OSError:
             if os.path.isdir(real):
                 print('Kept %s (it still holds other files).' % real)
+    return removed
 
 
 def cmd_uninstall(args):
@@ -1521,21 +1728,42 @@ def cmd_uninstall(args):
             username = load_config(args.config)['username']
         except ConfigError:
             pass
-        delete_password(username)
+        had_password_file = os.path.exists(password_file())
+        delete_password(username)                 # also removes the password file
+        pw_removed = had_password_file and not os.path.exists(password_file())
         app_dirs = [os.path.realpath(d) for d in (config_dir(), support_dir(), log_dir())]
         custom = os.path.abspath(args.config)
-        plan = [(config_dir(), ('config.json', 'password', 'status.json')),
+        custom_dir = os.path.realpath(os.path.dirname(custom))
+        custom_name = os.path.basename(custom)
+        plan = [(config_dir(), ('config.json', 'password', 'status.json',
+                                'config.json.*.tmp', 'password.*.tmp', 'status.json.*.tmp')),
                 (support_dir(), ('ProtonPortSync.lock',)),
                 (log_dir(), ('ProtonPortSync.log', 'ProtonPortSync.log.1'))]
-        if os.path.realpath(os.path.dirname(custom)) in app_dirs:
-            plan.append((os.path.dirname(custom), ('status.json',)))
+        if custom_dir in app_dirs:
+            # A --config file inside an app folder belongs to the app: remove it with its leftover temp files.
+            plan.append((custom_dir, (glob.escape(custom_name), glob.escape(custom_name) + '.*.tmp',
+                                      'status.json')))
         else:
             if os.path.exists(custom):
                 print('Kept your settings file %s (it is outside the ProtonPortSync folders).' % custom)
             if os.path.exists(status_path(custom)):
                 print('Kept %s (it is outside the ProtonPortSync folders).' % status_path(custom))
-        _purge_files(plan)
-        print('Removed the service, settings, saved password and logs.')
+        removed = _purge_files(plan)
+        custom_removed = custom_dir in app_dirs and os.path.join(custom_dir, custom_name) in removed
+        if custom_removed:
+            print('Removed your settings file %s (it was inside the ProtonPortSync folders).' % custom)
+        settings_removed = custom_removed or any(os.path.basename(p) == 'config.json' for p in removed)
+        logs_removed = any(os.path.basename(p).startswith('ProtonPortSync.log') for p in removed)
+        what = ['the service']
+        if settings_removed:
+            what.append('settings')
+        if pw_removed:
+            what.append('saved password')
+        if logs_removed:
+            what.append('logs')
+        print('Removed %s.' % ', '.join(what))
+        if not settings_removed:
+            print('No settings file was found to remove.')
     else:
         print('Removed the service. Settings and logs were kept (use --purge to delete them too).')
     return 0
@@ -1566,7 +1794,7 @@ def _remove_stale_password_file():
 
 def cmd_setup(args):
     setup_logging(quiet=True)
-    acquire_lock()          # taken only when the service is not running; never waits
+    _take_lock_quietly()    # taken only when the service is not running; never waits
     interactive = sys.stdin.isatty()
     cfg = dict(DEFAULTS)
     try:
@@ -1597,8 +1825,8 @@ def cmd_setup(args):
     elif interactive and not args.url:
         print('\n== Port check (optional)')
         host = urllib.parse.urlparse(str(cfg.get('port_check_url') or '')).hostname or 'the configured service'
-        print('Every %s minutes ProtonPortSync can ask a public web service (%s)'
-              % (cfg.get('port_check_minutes'), host))
+        print('Every %d minutes ProtonPortSync can ask a public web service (%s)'
+              % (port_check_minutes(cfg), host))
         print('whether your forwarded port is really open, and warn you in the log if not. That service')
         print('sees your VPN IP address and port number. It stays off unless you say yes.')
         cfg['port_check'] = _yes('Enable the internet port check?', bool(cfg.get('port_check')))
@@ -1647,7 +1875,7 @@ def cmd_setup(args):
     previous = os.environ.get('PROTONPORTSYNC_PASSWORD')
     os.environ['PROTONPORTSYNC_PASSWORD'] = password
     try:
-        cmd_once(args)
+        _once(args, guarded=False)          # setup's own sync always logs in with the password just entered
     finally:
         if previous is None:
             os.environ.pop('PROTONPORTSYNC_PASSWORD', None)
@@ -1657,6 +1885,7 @@ def cmd_setup(args):
     want_install = args.install or (interactive and not args.no_install and
                                     _yes('\nStart automatically at login?', True))
     if want_install:
+        release_lock()      # the lock is still held by this process; the new service must be able to take it
         return cmd_install(args)
     print('\nDone. Run "python3 protonportsync.py status" to check, or "install" to start at login.')
     return 0
@@ -1674,13 +1903,31 @@ def cmd_print_unit(args):
     return 0
 
 
+class _ConfigAction(argparse.Action):
+    """--config. Sets config, and records whether it came before the command (_top_config) or after it (_sub_config)."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.config = values
+        setattr(namespace, self.dest, values)
+
+
+def _warn_config_conflict(args):
+    top, sub = getattr(args, '_top_config', None), getattr(args, '_sub_config', None)
+    if top is not None and sub is not None and top != sub:
+        print('Warning: --config is given before and after the command with different values (%s and %s). '
+              'Using %s, the one after the command.' % (top, sub, sub), file=sys.stderr)
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog='protonportsync.py',
                                      description='Keep qBittorrent in sync with ProtonVPN port forwarding.')
-    parser.add_argument('--config', default=default_config_path(), help='path to config.json')
+    parser.set_defaults(config=default_config_path())
+    parser.add_argument('--config', action=_ConfigAction, dest='_top_config', default=None, metavar='PATH',
+                        help='path to config.json')
     # Also accepted after the command name. SUPPRESS keeps the top-level value when it is not repeated.
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument('--config', default=argparse.SUPPRESS, help='path to config.json')
+    common.add_argument('--config', action=_ConfigAction, dest='_sub_config', default=argparse.SUPPRESS,
+                        metavar='PATH', help='path to config.json')
     sub = parser.add_subparsers(dest='command')
 
     def add(name, **kwargs):
@@ -1689,7 +1936,8 @@ def build_parser():
     add('status', help='show current state').set_defaults(func=cmd_status)
     add('once', help='run one sync cycle').set_defaults(func=cmd_once)
     run = add('run', help='run in the foreground')
-    run.add_argument('--interval', type=int, default=0, help='poll interval in seconds (default 20)')
+    run.add_argument('--interval', type=int, default=0,
+                     help='poll interval in seconds (default: interval_seconds from config (20))')
     run.set_defaults(func=cmd_run)
     add('install', help='install/update the systemd user service').set_defaults(func=cmd_install)
     un = add('uninstall', help='remove the systemd user service')
@@ -1716,6 +1964,7 @@ def build_parser():
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    _warn_config_conflict(args)
     if not getattr(args, 'func', None):
         parser.print_help()
         return 0
