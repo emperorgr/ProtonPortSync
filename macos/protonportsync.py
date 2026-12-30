@@ -193,11 +193,18 @@ def save_config(path, cfg):
 
 # --------------------------------------------------------------------------- helpers
 
-def run_command(args, timeout=10):
-    """Run a command and return (returncode, stdout). Never raises."""
+def run_command(args, timeout=10, input_data=None, stderr_too=False):
+    """Run a command and return (returncode, stdout). Never raises.
+
+    input_data (bytes) is written to the command's stdin. stderr_too appends stderr to the returned
+    text, for tools that print their result there (`security find-generic-password -g`)."""
     try:
-        proc = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
-        return proc.returncode, proc.stdout.decode('utf-8', 'replace')
+        proc = subprocess.run(args, input=input_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout)
+        text = proc.stdout.decode('utf-8', 'replace')
+        if stderr_too:
+            text += proc.stderr.decode('utf-8', 'replace')
+        return proc.returncode, text
     except FileNotFoundError:
         return 127, ''
     except (subprocess.TimeoutExpired, OSError):
@@ -210,25 +217,94 @@ def is_macos():
 
 # --------------------------------------------------------------------------- keychain
 
+class KeychainError(Exception):
+    """A password that cannot be stored safely. The message is meant for the user."""
+
+
+# `security -i` reads each command line into a 4096-byte buffer (SecurityTool, readline with
+# MAX_LINE_LEN). The limit below counts the whole encoded line, including its newline.
+KEYCHAIN_LINE_LIMIT = 4095
+
+
+def _security_quote(text):
+    """Quote one argument for the tokenizer of `security -i`. Inside double quotes that tokenizer
+    keeps spaces, single quotes, $, # and non-ASCII text as they are; a backslash escapes the next
+    character, so backslash and double quote are escaped."""
+    return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def _read_keychain_password(username):
+    """The stored password, or None when the item is missing or cannot be read. It is the same item
+    get_password reads, but PROTONPORTSYNC_PASSWORD is ignored.
+
+    `find-generic-password -w` prints non-ASCII passwords as hex of their UTF-8 bytes, so a printable
+    password that looks like hex would be misread. `-g` prints `password: "text"` for text and
+    `password: 0x<hex>  "<display>"` for data, so the two forms can be told apart."""
+    rc, text = run_command(['/usr/bin/security', 'find-generic-password',
+                            '-a', username, '-s', KEYCHAIN_SERVICE, '-g'], stderr_too=True)
+    if rc != 0:
+        return None
+    for line in text.splitlines():
+        if line.startswith('password: '):
+            return _parse_password_value(line[len('password: '):])
+    return None
+
+
+def _parse_password_value(value):
+    match = re.match(r'0x([0-9A-Fa-f]+)(?:  ".*")?$', value)
+    if match:
+        try:
+            return bytes.fromhex(match.group(1)).decode('utf-8')
+        except ValueError:          # odd number of digits, or bytes that are not UTF-8
+            return None
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        return value[1:-1]
+    return None
+
+
 def get_password(cfg):
     env = os.environ.get('PROTONPORTSYNC_PASSWORD')
     if env:
         return env
     if not is_macos():
         raise ConfigError('No Keychain on this platform; set PROTONPORTSYNC_PASSWORD.')
-    rc, out = run_command(['/usr/bin/security', 'find-generic-password',
-                           '-a', cfg['username'], '-s', KEYCHAIN_SERVICE, '-w'])
-    if rc != 0 or not out:
+    password = _read_keychain_password(cfg['username'])
+    if not password:
         raise ConfigError('Password not found in the macOS Keychain. Run "python3 protonportsync.py setup" again.')
-    return out.rstrip('\n')
+    return password
 
 
 def store_password(username, password):
-    """Store in the login Keychain. Note: `security` takes the password as an
-    argument, so it is visible to other local users via `ps` for a few milliseconds."""
-    rc, _ = run_command(['/usr/bin/security', 'add-generic-password', '-a', username,
-                         '-s', KEYCHAIN_SERVICE, '-w', password, '-U'])
-    return rc == 0
+    """Store the password in the login Keychain and read it back. Returns True only when the stored
+    value equals the password.
+
+    The password is not an argument: the command is written to `security -i` on stdin, so `ps`
+    shows only ['/usr/bin/security', '-i']. There is no fallback to the command line. A password
+    with a line break or NUL, an empty one, or one whose line would not fit the tool's buffer raises
+    KeychainError. The exit status of `security -i` is not trusted (a failed command does not
+    always make it fail), so the item is read back and compared."""
+    if not password:
+        raise KeychainError('The password is empty. Nothing was saved.')
+    for label, text in (('user name', username), ('password', password)):
+        if any(ch in text for ch in ('\n', '\r', '\x00')):
+            raise KeychainError('The %s contains a line break or a NUL character, which the macOS '
+                                'security tool cannot store. Nothing was saved.' % label)
+    try:
+        line = ' '.join(['add-generic-password',
+                         '-a', _security_quote(username),
+                         '-s', _security_quote(KEYCHAIN_SERVICE),
+                         '-w', _security_quote(password),
+                         '-U']) + '\n'
+        data = line.encode('utf-8')
+    except UnicodeEncodeError:
+        raise KeychainError('The password is not valid text and cannot be stored. Nothing was saved.')
+    if len(data) > KEYCHAIN_LINE_LIMIT:
+        raise KeychainError('The password is too long for the macOS security tool (more than about '
+                            '4000 bytes once encoded). Choose a shorter password. Nothing was saved.')
+    rc, _ = run_command(['/usr/bin/security', '-i'], input_data=data)
+    if rc != 0:
+        return False
+    return _read_keychain_password(username) == password
 
 
 def delete_password(username):
@@ -1615,7 +1691,12 @@ def cmd_setup(args):
 
     print('\n== Saving configuration')
     if is_macos():
-        if store_password(cfg['username'], password):
+        try:
+            stored = store_password(cfg['username'], password)
+        except KeychainError as exc:
+            print(exc)
+            return 1
+        if stored:
             print('Password stored in the macOS Keychain.')
         else:
             print('Could not write to the Keychain. Aborting so no password is left unprotected.')

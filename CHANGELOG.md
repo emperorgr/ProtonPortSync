@@ -22,6 +22,13 @@ Known limitations of the current versions:
 - The start counter of an unconfirmed version is reset to 1 after 10 minutes without an unhandled error, so
   restarts while qBittorrent is closed cannot reach the rollback limit by themselves.
 - A version that is still unconfirmed after 24 hours no longer blocks later update checks.
+- A newer release installed over such an unconfirmed version keeps the last confirmed version as the rollback
+  target. Before, the unconfirmed version became the target, so a rollback could return to a version that had
+  never been confirmed. The confirmed backup is kept and pruning protects it. If that backup is missing or
+  incomplete, the running version is backed up instead and a warning is logged.
+- If copying the new files fails during such an update, the running files are restored from a temporary copy,
+  and the marker goes back to the confirmed target.
+- While a rollback restore is outstanding, no update is installed and a healthy start does not confirm the files.
 - A rollback whose restore fails keeps its marker and is retried on the next start.
 - Backups are written under a temporary name and marked `.complete` last. An incomplete backup is never
   restored, and an update is not installed without a complete one.

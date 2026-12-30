@@ -97,6 +97,8 @@ jobs:
 
       - name: Unit and mock end-to-end tests
         working-directory: macos
+        env:
+          PPS_REAL_KEYCHAIN: '1'      # round-trips a throwaway item through the login Keychain
         run: python3 -m unittest discover -s tests -v
 
       - name: Generated LaunchAgent plist is valid

@@ -17,6 +17,9 @@
       * The current files are backed up first (into a folder marked '.complete' once
         all files are copied). If the new version is not confirmed after 3 unconfirmed
         starts, the fourth start rolls it back automatically and skips it.
+      * If a newer release arrives while an update is still unconfirmed after 24 hours,
+        it is installed over the unconfirmed one, but the rollback target stays the last
+        CONFIRMED version and its backup.
       * A git checkout is never touched (update it with "git pull").
       * Settings, Keychain/DPAPI password and logs live outside the install
         folder and are never modified.
@@ -322,14 +325,43 @@ function Remove-OldBackups {
     }
 }
 
+function Write-InstallSnapshot {
+    <# Copies the running files into -Dest. The copy goes to <Dest>.tmp first, '.complete' is
+       written last and then the folder is renamed, so a crash never leaves a half-written folder
+       under the final name. Throws if the copy fails, and then removes the .tmp folder. #>
+    param([string]$Dest)
+    $dir = Get-UpdateInstallDir
+    $tmp = "$Dest.tmp"
+    # A leftover folder under the final name would make Move-Item nest the new copy inside it.
+    if (Test-Path -LiteralPath $Dest) { Remove-Item -LiteralPath $Dest -Recurse -Force }
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
+    try {
+        foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
+            if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $tmp -Force }
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $tmp 'ProtonPortSync.ps1'))) {
+            throw 'ProtonPortSync.ps1 was not copied into the backup'
+        }
+        [IO.File]::WriteAllText((Join-Path $tmp '.complete'), $script:Version, (New-Object System.Text.UTF8Encoding $false))
+        Move-Item -LiteralPath $tmp -Destination $Dest
+    } catch {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
+
+function Get-InFlightBackupDir {
+    <# Temporary copy of the running files, taken while a superseding update is copied. It is used
+       only to restore the running files after a failed copy. It is never a rollback target. #>
+    return (Join-Path (Get-UpdateStateDir) 'backup-inflight')
+}
+
 function Backup-CurrentInstall {
-    <# Writes the running files to <state>\backup\<ver> (via <ver>.tmp, so a crash never leaves a
-       half-written folder under the final name). '.complete' is written last, then the folder is
-       renamed. Returns the folder path. Throws if the copy fails. #>
-    $dir  = Get-UpdateInstallDir
+    <# Writes the running files to <state>\backup\<ver> (see Write-InstallSnapshot). Returns the
+       folder path. Throws if the copy fails. #>
     $root = Join-Path (Get-UpdateStateDir) 'backup'
     $dest = Join-Path $root $script:Version
-    $tmp  = Join-Path $root ($script:Version + '.tmp')
     New-Item -ItemType Directory -Path $root -Force | Out-Null
 
     $pendingBackup = [string](Get-UpdateState).PendingBackup
@@ -345,21 +377,7 @@ function Backup-CurrentInstall {
         # Incomplete (an interrupted earlier run, or a folder from an older version): redo it.
         Remove-Item -LiteralPath $dest -Recurse -Force
     }
-    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-    New-Item -ItemType Directory -Path $tmp -Force | Out-Null
-    try {
-        foreach ($file in (Get-ChildItem -LiteralPath $dir -File)) {
-            if (Test-UpdateFileName $file.Name) { Copy-Item -LiteralPath $file.FullName -Destination $tmp -Force }
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $tmp 'ProtonPortSync.ps1'))) {
-            throw 'ProtonPortSync.ps1 was not copied into the backup'
-        }
-        [IO.File]::WriteAllText((Join-Path $tmp '.complete'), $script:Version, (New-Object System.Text.UTF8Encoding $false))
-        Move-Item -LiteralPath $tmp -Destination $dest
-    } catch {
-        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-        throw
-    }
+    Write-InstallSnapshot -Dest $dest
     Remove-OldBackups -Root $root -Protect $protect
     return $dest
 }
@@ -392,6 +410,7 @@ function Copy-StagedFiles {
 function Install-Update {
     param($Release)
     $work = Join-Path ([IO.Path]::GetTempPath()) ('pps-update-' + [guid]::NewGuid().ToString('N'))
+    $inflight = Get-InFlightBackupDir
     try {
         $stage = Join-Path $work 'stage'
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
@@ -409,19 +428,51 @@ function Install-Update {
         if ($script:UpdateStateUnreadable) {
             throw 'update-state.json cannot be read, so the update is not installed without rollback protection (fix or delete that file)'
         }
+        # While a rollback's restore is outstanding the running files may be a mix of two
+        # versions: nothing is installed over them until that restore has completed.
+        if ($state.RestoreFailed) {
+            throw 'a previous rollback has not finished (its restore failed); the update is not installed until it has'
+        }
 
-        $backup = Backup-CurrentInstall
-        # Without a complete backup there is nothing to roll back to, so do not install.
-        if (-not (Test-BackupComplete -BackupDir $backup)) {
-            throw 'the backup of the current version is incomplete; the update was not installed'
+        # An update that is still unconfirmed here (older than 24 hours) is superseded. The rollback
+        # target stays the last CONFIRMED version: its backup is kept, and the unconfirmed files are
+        # not backed up as a rollback target.
+        $keepTarget = $false
+        if ($state.PendingTo -and ($state.PendingTo -eq $script:Version)) {
+            if (Test-BackupComplete -BackupDir ([string]$state.PendingBackup)) { $keepTarget = $true }
+            else {
+                Write-Log ("The backup of $($state.PendingFrom), the last confirmed version, is missing or incomplete; " +
+                           "$script:Version is backed up as the rollback target instead.") 'WARN'
+            }
+        }
+
+        $previous = $null
+        $backup = $null
+        if ($keepTarget) {
+            $previous = [pscustomobject]@{
+                PendingFrom     = $state.PendingFrom
+                PendingTo       = $state.PendingTo
+                PendingAttempts = $state.PendingAttempts
+                PendingBackup   = $state.PendingBackup
+                PendingSince    = $state.PendingSince
+            }
+            # A temporary copy of the running files, used only if copying the new files fails.
+            Write-InstallSnapshot -Dest $inflight  # replaces any leftover from an interrupted run
+            Write-Log "Update $($state.PendingTo) was not confirmed; $($Release.Version) supersedes it. The rollback target stays $($state.PendingFrom)." 'WARN'
+        } else {
+            $backup = Backup-CurrentInstall
+            # Without a complete backup there is nothing to roll back to, so do not install.
+            if (-not (Test-BackupComplete -BackupDir $backup)) {
+                throw 'the backup of the current version is incomplete; the update was not installed'
+            }
+            $state.PendingFrom   = $script:Version
+            $state.PendingBackup = $backup
         }
 
         # The pending marker is written BEFORE any file is replaced, so a crash during the
         # copy is still visible to the next start.
-        $state.PendingFrom     = $script:Version
         $state.PendingTo       = $Release.Version.ToString()
         $state.PendingAttempts = 0
-        $state.PendingBackup   = $backup
         $state.PendingSince    = [datetime]::UtcNow.ToString('o')
         $state.RestoreFailed   = $false
         Save-UpdateState $state
@@ -430,6 +481,26 @@ function Install-Update {
             Copy-StagedFiles -StageDir $stage
         } catch {
             $why = $_.Exception.Message
+            if ($keepTarget) {
+                # The running files come back from the temporary copy. The marker goes back to the
+                # confirmed target with its counters, so it describes the files that run again.
+                $restoreNote = 'the previous version was restored'
+                $restoreFailed = $false
+                try { Restore-UpdateBackup -BackupDir $inflight }
+                catch {
+                    $restoreFailed = $true
+                    $restoreNote = "restoring the previous version also failed: $($_.Exception.Message)"
+                    Write-Log "Restoring the running files failed. The rollback to $($previous.PendingFrom) stays pending and is retried on the next start." 'ERROR'
+                }
+                $state.PendingFrom     = $previous.PendingFrom
+                $state.PendingTo       = $previous.PendingTo
+                $state.PendingAttempts = $previous.PendingAttempts
+                $state.PendingBackup   = $previous.PendingBackup
+                $state.PendingSince    = $previous.PendingSince
+                $state.RestoreFailed   = $restoreFailed
+                Save-UpdateState $state
+                throw "could not replace the files ($why); $restoreNote"
+            }
             $restoreNote = 'the previous version was restored'
             try { Restore-UpdateBackup -BackupDir $backup }
             catch { $restoreNote = "restoring the previous version also failed: $($_.Exception.Message)" }
@@ -439,8 +510,13 @@ function Install-Update {
             throw "could not replace the files ($why); $restoreNote"
         }
         Update-LauncherIfOld
+        if ($keepTarget) {
+            # Pruning still protects the confirmed target: it is the only rollback point.
+            Remove-OldBackups -Root (Join-Path (Get-UpdateStateDir) 'backup') -Protect @([string]$state.PendingBackup)
+        }
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $inflight -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -602,6 +678,8 @@ function Reset-UpdateStartAttempts {
 
 function Confirm-UpdateHealthy {
     $state = Get-UpdateState
+    # A restore that has not completed leaves the files mixed: running normally does not confirm them.
+    if ($state.RestoreFailed) { return }
     if ($state.PendingTo -and ($state.PendingTo -eq $script:Version)) {
         $state.PendingTo = ''; $state.PendingFrom = ''; $state.PendingAttempts = 0; $state.PendingBackup = ''
         $state.PendingSince = ''; $state.RestoreFailed = $false

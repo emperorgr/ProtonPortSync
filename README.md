@@ -165,9 +165,15 @@ How it stays safe:
   **fourth**, the next start restores the previous files (only the allow-listed names are restored) and that
   version is skipped from then on. A version that has run for 10 minutes without an unhandled error resets
   this count to 1.
-* If the restore itself fails, the pending marker is kept and the restore is retried on the next start.
+* If the restore itself fails, the pending marker is kept and the restore is retried on the next start. While
+  that restore is outstanding, no update is installed and a healthy start does not confirm the files.
 * While an update is still unconfirmed, no second update is installed, for up to **24 hours**. After that an
-  unconfirmed update no longer blocks the check.
+  unconfirmed update no longer blocks the check. A newer release installed then keeps the last **confirmed**
+  version as the rollback target: its backup is kept, and the unconfirmed version is not backed up as a target.
+  A rollback returns to the confirmed version. If that backup is missing or incomplete, the running version is
+  backed up instead and a warning is logged.
+* If copying the new files fails, the running files are restored from a temporary copy, and the marker goes
+  back to the confirmed target with its counters.
 * The state file `update-state.json` that holds this bookkeeping is written atomically. An empty file counts as
   defaults. If the file exists but cannot be read, it is never overwritten, the checks back off to one hour, and
   no update is installed until it is fixed or deleted.

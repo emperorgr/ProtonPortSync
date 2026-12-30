@@ -21,6 +21,7 @@ import threading
 import time
 import unittest
 import urllib.parse
+import uuid
 import warnings
 from unittest import mock
 
@@ -542,7 +543,7 @@ class MacKeychainCacheTests(unittest.TestCase):
         self.keychain = []
         self.keychain_result = (44, '')          # 44 = item not found
 
-        def fake_run(args, timeout=10):
+        def fake_run(args, timeout=10, **kwargs):
             if list(args[:2]) == ['/usr/bin/security', 'find-generic-password']:
                 self.keychain.append(list(args))
                 return self.keychain_result
@@ -571,7 +572,7 @@ class MacKeychainCacheTests(unittest.TestCase):
         self.assertEqual(len(self.keychain), 2)
 
     def test_successful_session_does_not_reread_the_keychain_on_every_cycle(self):
-        self.keychain_result = (0, 'secret\n')
+        self.keychain_result = (0, fake_find_output('secret'))
         self.assertTrue(self.cycle())
         self.assertTrue(self.cycle())
         settled = len(self.keychain)
@@ -715,6 +716,237 @@ class MacPurgeTests(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.logs, 'ProtonPortSync.log')))
         self.assertTrue(os.path.exists(os.path.join(self.app, 'notes.txt')))
         self.assertIn(['delete_password', 'alex'], self.calls)
+
+
+# --------------------------------------------------------------------------- Keychain storage
+
+def security_split(line):
+    """Model of the tokenizer of `security -i` as summarized from Apple's SecurityTool source
+    (split_line): whitespace separates arguments; a quote at the start of an argument opens a quoted
+    argument that ends at the same quote character; backslash escapes the next character, inside and
+    outside quotes. The test is only as good as this model."""
+    args, current, started, quote, escaped = [], '', False, None, False
+    for ch in line:
+        if escaped:
+            current += ch
+            escaped, started = False, True
+        elif ch == '\\':
+            escaped = started = True
+        elif quote:
+            if ch == quote:
+                quote = None
+            else:
+                current += ch
+        elif ch in '"\'' and not started:
+            quote = ch
+            started = True
+        elif ch.isspace():
+            if started:
+                args.append(current)
+            current, started = '', False
+        else:
+            current += ch
+            started = True
+    if started:
+        args.append(current)
+    return args
+
+
+def fake_find_output(password):
+    """What `find-generic-password -g` prints on stderr: quoted text for printable ASCII, hex of the
+    UTF-8 bytes (with a quoted display form) otherwise."""
+    if all(32 <= ord(ch) < 127 for ch in password):
+        return 'keychain: "/Users/x/Library/Keychains/login.keychain-db"\npassword: "%s"\n' % password
+    return 'password: 0x%s  "%s"\n' % (password.encode('utf-8').hex().upper(), password)
+
+
+class FakeSecurity(object):
+    """Stands in for /usr/bin/security through run_command: keeps items in a dict and records calls."""
+
+    def __init__(self):
+        self.calls = []
+        self.items = {}
+        self.add_rc = 0
+        self.mangle = None          # applied to the stored password, to simulate a silent failure
+
+    def __call__(self, args, timeout=10, input_data=None, stderr_too=False):
+        args = list(args)
+        self.calls.append((args, input_data))
+        if args == ['/usr/bin/security', '-i']:
+            if self.add_rc:
+                return self.add_rc, ''
+            tokens = security_split(input_data.decode('utf-8'))
+            self.last_tokens = tokens
+            assert tokens[0] == 'add-generic-password' and tokens[7] == '-U', tokens
+            key = (tokens[2], tokens[4])
+            stored = tokens[6] if self.mangle is None else self.mangle(tokens[6])
+            if stored is None:
+                self.items.pop(key, None)
+            else:
+                self.items[key] = stored
+            return 0, ''
+        if args[:2] == ['/usr/bin/security', 'find-generic-password']:
+            key = (args[args.index('-a') + 1], args[args.index('-s') + 1])
+            if key not in self.items:
+                return 44, ''
+            return 0, fake_find_output(self.items[key])
+        if args[:2] == ['/usr/bin/security', 'delete-generic-password']:
+            self.items.pop((args[args.index('-a') + 1], args[args.index('-s') + 1]), None)
+            return 0, ''
+        return 1, ''
+
+
+TRICKY_PASSWORDS = [
+    'pass word "quoted" end',
+    "it's a 'single' one",
+    'back\\slash\\\\double\\',
+    'dollar $HOME ${PATH} $(id)',
+    'hash # not a comment',
+    'ünïcödé pässwörd ✓ 日本語',
+    '"starts and ends with quotes"',
+    '\\"escaped\\" \\\\ end',
+    'tab\tinside and trailing space ',
+    '-w -U -a -s --',
+]
+
+
+class MacKeychainStoreTests(unittest.TestCase):
+    """store_password and the read-back run against a FakeSecurity; no Keychain is touched."""
+
+    def setUp(self):
+        self.security = FakeSecurity()
+        patched(self, pps, 'run_command', self.security)
+
+    def test_password_is_never_in_an_argument_list(self):
+        password = 'Sekret pass "with" \\ $odd #chars ✓'
+        self.assertTrue(pps.store_password('alex', password))
+        for args, _ in self.security.calls:
+            self.assertEqual(args[:1], ['/usr/bin/security'])
+            for arg in args:
+                self.assertNotIn(password, arg)
+        argv, data = self.security.calls[0]
+        self.assertEqual(argv, ['/usr/bin/security', '-i'])
+        self.assertIn(pps._security_quote(password).encode('utf-8'), data)   # it goes to stdin, quoted
+
+    def test_quoting_survives_the_tokenizer_model(self):
+        for password in TRICKY_PASSWORDS:
+            with self.subTest(password=password):
+                self.security = FakeSecurity()
+                patched(self, pps, 'run_command', self.security)
+                self.assertTrue(pps.store_password('alex', password))
+                tokens = self.security.last_tokens
+                self.assertEqual(tokens, ['add-generic-password', '-a', 'alex', '-s', pps.KEYCHAIN_SERVICE,
+                                          '-w', password, '-U'])
+
+    def test_quoting_of_each_special_character(self):
+        for text in ('a b', 'a"b', "a'b", 'a\\b', 'a$b', 'a#b', 'é✓', '\t', ' lead', 'trail '):
+            with self.subTest(text=text):
+                self.assertEqual(security_split(pps._security_quote(text)), [text])
+
+    def test_stored_value_is_read_back_and_compared(self):
+        self.assertTrue(pps.store_password('alex', 'secret one'))
+        self.assertEqual(pps._read_keychain_password('alex'), 'secret one')
+
+    def test_non_ascii_password_round_trips_from_hex_output(self):
+        password = 'ã!¼àÁu ✓'
+        self.assertTrue(pps.store_password('alex', password))
+        self.assertIn('password: 0x', fake_find_output(password))
+        self.assertEqual(pps._read_keychain_password('alex'), password)
+
+    def test_printable_text_that_looks_like_hex_is_not_decoded(self):
+        for password in ('deadbeef', '0x41424344', '41424344', 'cafe0000'):
+            with self.subTest(password=password):
+                self.assertTrue(pps.store_password('alex', password))
+                self.assertEqual(pps._read_keychain_password('alex'), password)
+
+    def test_hex_form_is_decoded_and_unknown_forms_are_refused(self):
+        self.assertEqual(pps._parse_password_value('0x41424344  "ABCD"'), 'ABCD')
+        self.assertEqual(pps._parse_password_value('"0x41"'), '0x41')
+        self.assertIsNone(pps._parse_password_value('0x414'))              # odd number of digits
+        self.assertIsNone(pps._parse_password_value('0xFFFE  "x"'))        # not UTF-8
+        self.assertIsNone(pps._parse_password_value('plain text'))
+
+    def test_refused_characters_never_reach_security(self):
+        for ch in ('\n', '\r', '\x00'):
+            with self.subTest(char=repr(ch)):
+                with self.assertRaises(pps.KeychainError) as caught:
+                    pps.store_password('alex', 'abc' + ch + 'def')
+                self.assertIn('password', str(caught.exception))
+                with self.assertRaises(pps.KeychainError):
+                    pps.store_password('al' + ch + 'ex', 'abcdef')
+        self.assertEqual(self.security.calls, [])
+
+    def test_empty_password_is_refused(self):
+        with self.assertRaises(pps.KeychainError):
+            pps.store_password('alex', '')
+        self.assertEqual(self.security.calls, [])
+
+    def test_line_longer_than_the_tool_buffer_is_refused_without_argv_fallback(self):
+        self.assertTrue(pps.store_password('alex', 'x' * 3900))
+        before = len(self.security.calls)
+        with self.assertRaises(pps.KeychainError) as caught:
+            pps.store_password('alex', 'x' * 4096)
+        self.assertIn('too long', str(caught.exception))
+        self.assertEqual(len(self.security.calls), before)      # nothing was run, not even with argv
+
+    def test_unencodable_password_is_refused(self):
+        with self.assertRaises(pps.KeychainError):
+            pps.store_password('alex', 'bad \ud800 surrogate')
+        self.assertEqual(self.security.calls, [])
+
+    def test_security_failure_returns_false(self):
+        self.security.add_rc = 1
+        self.assertFalse(pps.store_password('alex', 'secret one'))
+
+    def test_verify_failure_returns_false_even_though_security_exited_zero(self):
+        self.security.mangle = lambda password: password + 'x'     # stored value differs
+        self.assertFalse(pps.store_password('alex', 'secret one'))
+
+    def test_item_missing_after_add_returns_false(self):
+        self.security.mangle = lambda password: None
+        self.assertFalse(pps.store_password('alex', 'secret one'))
+
+    def test_get_password_reads_the_keychain_when_no_override_is_set(self):
+        patched_env(self, remove=('PROTONPORTSYNC_PASSWORD',))
+        patched(self, pps, 'is_macos', lambda: True)
+        self.assertTrue(pps.store_password('alex', 'from keychain'))
+        self.assertEqual(pps.get_password({'username': 'alex'}), 'from keychain')
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and os.environ.get('PPS_REAL_KEYCHAIN') == '1',
+                     'real Keychain test: macOS only, set PPS_REAL_KEYCHAIN=1')
+class MacRealKeychainTests(unittest.TestCase):
+    """Writes a throwaway item in the login Keychain under a unique service name and deletes it."""
+
+    def setUp(self):
+        patched_env(self, remove=('PROTONPORTSYNC_PASSWORD',))
+        self.service = 'ProtonPortSync-test-%s' % uuid.uuid4().hex
+        self.username = 'pps-test-%s' % uuid.uuid4().hex[:8]
+        patched(self, pps, 'KEYCHAIN_SERVICE', self.service)
+        self.addCleanup(pps.delete_password, self.username)     # runs before the service is restored
+        original = pps.run_command
+        self.argv = []
+
+        def spy(args, timeout=10, input_data=None, stderr_too=False):
+            self.argv.append(list(args))
+            return original(args, timeout=timeout, input_data=input_data, stderr_too=stderr_too)
+        patched(self, pps, 'run_command', spy)
+
+    def test_round_trip_of_tricky_passwords(self):
+        for password in TRICKY_PASSWORDS:
+            with self.subTest(password=password):
+                self.assertTrue(pps.store_password(self.username, password))
+                self.assertEqual(pps.get_password({'username': self.username}), password)
+        for args in self.argv:
+            for arg in args:
+                for password in TRICKY_PASSWORDS:
+                    self.assertNotIn(password, arg)
+        self.assertIn(['/usr/bin/security', '-i'], self.argv)
+
+    def test_overwrite_replaces_the_password(self):
+        self.assertTrue(pps.store_password(self.username, 'first "value" here'))
+        self.assertTrue(pps.store_password(self.username, 'second \\ value $here'))
+        self.assertEqual(pps.get_password({'username': self.username}), 'second \\ value $here')
 
 
 if __name__ == '__main__':

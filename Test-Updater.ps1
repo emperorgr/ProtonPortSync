@@ -518,6 +518,156 @@ try {
         Assert-That (-not ($script:StoppedIds -contains 4105) -and -not ($script:StoppedIds -contains 4106)) 'a copy in a similarly named folder (install-copy, install-old) is not stopped'
         Assert-That (@($script:Launched).Count -eq 1) 'the background service is started again once'
         Remove-Item Function:\Get-CimInstance, Function:\Stop-Process, Function:\Start-Process -ErrorAction SilentlyContinue
+
+        Write-Host 'Superseding an unconfirmed update keeps the last confirmed rollback target'
+        # Stand-ins with a version inside, so the files that run can be told apart.
+        function Set-InstalledStub {
+            param([string]$Version)
+            Set-Content -LiteralPath (Join-Path $script:InstallDir 'ProtonPortSync.ps1') -Value "`$script:Version = '$Version'" -Encoding ASCII
+            Set-Content -LiteralPath (Join-Path $script:InstallDir 'ProtonPortSync.Setup.ps1') -Value "# setup $Version" -Encoding ASCII
+            $script:Version = $Version
+        }
+        function New-VersionedBackup {
+            param([string]$Version, [string]$Path)
+            New-Item -ItemType Directory -Path $Path -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $Path 'ProtonPortSync.ps1') -Value "`$script:Version = '$Version'" -Encoding ASCII
+            Set-Content -LiteralPath (Join-Path $Path 'ProtonPortSync.Setup.ps1') -Value "# setup $Version" -Encoding ASCII
+            Set-Content -LiteralPath (Join-Path $Path '.complete') -Value $Version -Encoding ASCII
+        }
+        function Set-PendingAge {
+            param([double]$Hours)
+            $st = Get-UpdateState
+            $st.PendingSince = [datetime]::UtcNow.AddHours(-$Hours).ToString('o')
+            Save-UpdateState $st
+        }
+        function Get-MainVersionLine { ([IO.File]::ReadAllText((Join-Path $script:InstallDir 'ProtonPortSync.ps1'))).Trim() }
+        function Get-SetupLine { ([IO.File]::ReadAllText((Join-Path $script:InstallDir 'ProtonPortSync.Setup.ps1'))).Trim() }
+        $supRoot = Join-Path $script:UpdateStateDir 'backup'
+        $inflightDir = Get-InFlightBackupDir
+        foreach ($t in @('v1.3.2', 'v1.3.3', 'v1.3.4')) { New-FakeRelease -Tag $t -VersionInside ($t.TrimStart('v')) }
+        # Re-dot-sourcing the Updater (done below for the overrides) replaces the fake GitHub functions
+        # with the real ones, so this section re-applies the fakes after every re-dot-source.
+        $fakeGitHub = {
+            function Get-UpdateWebText {
+                param([string]$Uri)
+                if ($Uri -like '*releases.atom') { return (Get-FeedText) }
+                if ($Uri -like '*/releases/tags/*') { return ('{"tag_name":"' + (($Uri -split '/')[-1]) + '","draft":false,"prerelease":false}') }
+                throw "unexpected URI $Uri"
+            }
+            function Save-UpdateFile {
+                param([string]$Uri, [string]$OutFile)
+                if ($Uri -notmatch '/archive/refs/tags/(v[0-9.]+)\.zip$') { throw "unexpected URI $Uri" }
+                Copy-Item -LiteralPath (Join-Path $fixtures "$($Matches[1]).zip") -Destination $OutFile
+            }
+        }
+        . $fakeGitHub
+
+        Write-Host '  three-release chain: 1.3.1 confirmed, 1.3.2 and 1.3.3 superseded, 1.3.4 rolls back'
+        Remove-Item -LiteralPath $supRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Set-TestState
+        Set-InstalledStub '1.3.1'
+        $script:FeedTags = @('v1.3.2')
+        $r = Invoke-AutoUpdate -Config $null
+        $confirmedBackup = (Get-UpdateState).PendingBackup
+        Assert-That (($r.Result -eq 'updated') -and ((Get-UpdateState).PendingFrom -eq '1.3.1') -and (Test-BackupComplete -BackupDir $confirmedBackup)) '1.3.2 installed; 1.3.1 is the complete rollback target'
+        Set-InstalledStub '1.3.2'
+        Set-PendingAge 25
+        $script:FeedTags = @('v1.3.3')
+        $r = Invoke-AutoUpdate -Config $null
+        $st = Get-UpdateState
+        Assert-That (($r.Result -eq 'updated') -and ($st.PendingTo -eq '1.3.3') -and ($st.PendingFrom -eq '1.3.1') -and ($st.PendingBackup -eq $confirmedBackup)) '1.3.3 supersedes the unconfirmed 1.3.2; the target stays 1.3.1'
+        Assert-That ((-not (Test-Path -LiteralPath (Join-Path $supRoot '1.3.2'))) -and (-not (Test-Path -LiteralPath $inflightDir))) 'no backup of the unconfirmed 1.3.2 is kept as a target, and the temporary copy is removed'
+        Assert-That (([int]$st.PendingAttempts -eq 0) -and ((Get-PendingSince -State $st) -gt [datetime]::UtcNow.AddMinutes(-5))) 'attempts are reset and PendingSince is the new install time'
+        Assert-That ($st.SkipVersions.Count -eq 0) 'the superseded 1.3.2 is not skip-listed'
+        Set-InstalledStub '1.3.3'
+        Set-PendingAge 25
+        $script:FeedTags = @('v1.3.4')
+        $r = Invoke-AutoUpdate -Config $null
+        $st = Get-UpdateState
+        Assert-That (($r.Result -eq 'updated') -and ($st.PendingTo -eq '1.3.4') -and ($st.PendingFrom -eq '1.3.1') -and ($st.PendingBackup -eq $confirmedBackup)) '1.3.4 supersedes 1.3.3 as well; the target is still 1.3.1'
+        $script:Version = '1.3.4'
+        $st.PendingAttempts = 3
+        Save-UpdateState $st
+        $script:StartAttemptRegistered = $false
+        $res = Resolve-PendingUpdate
+        Assert-That (($res -eq 'rollback') -and ((Get-MainVersionLine) -match "Version = '1\.3\.1'") -and ((Get-SetupLine) -eq '# setup 1.3.1')) 'the fourth start rolls back to the confirmed 1.3.1 files, not to 1.3.3'
+        $st = Get-UpdateState
+        Assert-That (($st.SkipVersions -contains 'v1.3.4') -and -not ($st.SkipVersions -contains 'v1.3.2') -and -not ($st.SkipVersions -contains 'v1.3.3') -and ($st.PendingTo -eq '')) 'only the failed 1.3.4 is skip-listed; the superseded versions are not'
+
+        Write-Host '  copy failure while superseding'
+        Remove-Item -LiteralPath $supRoot -Recurse -Force -ErrorAction SilentlyContinue
+        New-VersionedBackup -Version '1.3.1' -Path (Join-Path $supRoot '1.3.1')
+        $confirmedBackup = Join-Path $supRoot '1.3.1'
+        function Set-Probation {
+            Set-InstalledStub '1.3.2'
+            Set-TestState @{ PendingFrom = '1.3.1'; PendingTo = '1.3.2'; PendingAttempts = 2; PendingBackup = $confirmedBackup
+                             PendingSince = [datetime]::UtcNow.AddHours(-25).ToString('o') }
+        }
+        Set-Probation
+        $sinceBefore = (Get-UpdateState).PendingSince
+        $script:FeedTags = @('v1.3.3')
+        function Copy-StagedFiles { param([string]$StageDir)
+            # Half of the copy happens, then it fails.
+            Set-Content -LiteralPath (Join-Path $script:InstallDir 'ProtonPortSync.Setup.ps1') -Value '# half copied 1.3.3' -Encoding ASCII
+            throw 'disk full' }
+        $r = Invoke-AutoUpdate -Config $null
+        Remove-Item Function:\Copy-StagedFiles
+        . (Join-Path $repoRoot 'ProtonPortSync.Updater.ps1')
+        . $fakeGitHub
+        $st = Get-UpdateState
+        Assert-That (($r.Result -eq 'error') -and ($r.Message -match 'could not replace the files')) "the copy failure is reported ($($r.Message))"
+        Assert-That (((Get-MainVersionLine) -match "Version = '1\.3\.2'") -and ((Get-SetupLine) -eq '# setup 1.3.2')) 'the running 1.3.2 files are restored, including the half-copied helper'
+        Assert-That (($st.PendingFrom -eq '1.3.1') -and ($st.PendingTo -eq '1.3.2') -and ($st.PendingBackup -eq $confirmedBackup) -and ([int]$st.PendingAttempts -eq 2) -and ($st.PendingSince -eq $sinceBefore) -and (-not $st.RestoreFailed)) 'the marker goes back to the confirmed target, with its counters, and the running version is still on probation'
+        Assert-That (-not (Test-Path -LiteralPath $inflightDir)) 'the temporary copy is removed after the restore'
+
+        Write-Host '  copy failure and a failed restore of the running files'
+        Set-Probation
+        $script:FeedTags = @('v1.3.3')
+        function Copy-StagedFiles { param([string]$StageDir) throw 'disk full' }
+        function Restore-UpdateBackup { param([string]$BackupDir) throw 'the disk is full' }
+        $r = Invoke-AutoUpdate -Config $null
+        Remove-Item Function:\Copy-StagedFiles, Function:\Restore-UpdateBackup
+        . (Join-Path $repoRoot 'ProtonPortSync.Updater.ps1')
+        . $fakeGitHub
+        $st = Get-UpdateState
+        Assert-That (($st.PendingTo -eq '1.3.2') -and ($st.PendingBackup -eq $confirmedBackup) -and $st.RestoreFailed) 'a failed restore keeps the marker, its confirmed backup and RestoreFailed'
+        $r = Invoke-AutoUpdate -Config $null
+        Assert-That (($r.Result -eq 'error') -and ($r.Message -match 'rollback has not finished')) 'while RestoreFailed is set, no newer release is installed over the mixed files'
+        Assert-That ((Get-MainVersionLine) -match "Version = '1\.3\.2'") 'nothing was written by the refused install'
+        $script:Version = '1.3.2'
+        Confirm-UpdateHealthy
+        Assert-That ((Get-UpdateState).RestoreFailed -and ((Get-UpdateState).PendingTo -eq '1.3.2')) 'a healthy start does not confirm mixed files while the restore is outstanding'
+        Set-TestState
+
+        Write-Host '  missing confirmed backup falls back to the running version'
+        Remove-Item -LiteralPath $supRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Set-Probation
+        Remove-Item -LiteralPath $confirmedBackup -Recurse -Force -ErrorAction SilentlyContinue
+        $script:FeedTags = @('v1.3.3')
+        $script:LogLines = @()
+        $r = Invoke-AutoUpdate -Config $null
+        $st = Get-UpdateState
+        Assert-That (($r.Result -eq 'updated') -and ($st.PendingFrom -eq '1.3.2') -and ($st.PendingBackup -eq (Join-Path $supRoot '1.3.2')) -and (Test-BackupComplete -BackupDir $st.PendingBackup)) 'with no complete backup of 1.3.1, the running 1.3.2 is backed up and becomes the rollback target'
+        Assert-That (@($script:LogLines | Where-Object { $_ -match '^WARN .*missing or incomplete' }).Count -eq 1) 'the fallback is logged as a warning'
+
+        Write-Host '  pruning keeps the confirmed backup while superseding'
+        Remove-Item -LiteralPath $supRoot -Recurse -Force -ErrorAction SilentlyContinue
+        New-VersionedBackup -Version '1.3.1' -Path (Join-Path $supRoot '1.3.1')
+        (Get-Item -LiteralPath (Join-Path $supRoot '1.3.1')).LastWriteTime = (Get-Date).AddDays(-30)
+        foreach ($n in 1..4) {
+            $p = Join-Path $supRoot "1.2.$n"
+            New-VersionedBackup -Version "1.2.$n" -Path $p
+            (Get-Item -LiteralPath $p).LastWriteTime = (Get-Date).AddDays(-$n)
+        }
+        $confirmedBackup = Join-Path $supRoot '1.3.1'
+        Set-Probation
+        $script:FeedTags = @('v1.3.3')
+        $r = Invoke-AutoUpdate -Config $null
+        $left = @(Get-ChildItem -LiteralPath $supRoot -Directory | ForEach-Object { $_.Name } | Sort-Object)
+        Assert-That (($r.Result -eq 'updated') -and ($left -contains '1.3.1')) "the oldest, confirmed backup survives pruning ($($left -join ', '))"
+        Assert-That (($left -join ',') -eq '1.2.1,1.2.2,1.2.3,1.3.1') 'the three newest other backups are kept, and the confirmed one on top of them'
+        Remove-Item -LiteralPath $supRoot -Recurse -Force -ErrorAction SilentlyContinue
+        Set-TestState
     }
     else {
         Write-Host 'LIVE: real GitHub'
